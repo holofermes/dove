@@ -1,0 +1,17 @@
+# ~/.config/dove/config.toml
+
+[llm]
+# OpenAI-compatible endpoint without auth, such as a llama.cpp server
+url = "http://localhost:8080/v1"
+model = "your-model"
+timeout = 60
+
+[search]
+results = 3      # chats returned, same as -n
+candidates = 30  # messages the LLM picks from
+per_chat = 3     # max candidate messages from one chat
+
+# remove a line to stop indexing that tool
+[sources]
+claude = "~/.claude/projects"
+codex = "~/.codex/sessions"
