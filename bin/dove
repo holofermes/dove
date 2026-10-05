@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# the plugin puts this folder on PATH; run dove with the newest Python found
-for py in python3.14 python3.13 python3.12 python3.11 python3; do
-  if command -v "$py" >/dev/null 2>&1; then
-    exec "$py" "$(dirname "$0")/../src/dove/__init__.py" "$@"
+# the plugin puts this folder on PATH; run dove with the newest working Python 3.9+.
+# Each candidate is tried for real: on Windows, python3 can be a Microsoft Store stub.
+here=$(dirname "$0")
+ok='import sys; sys.exit(sys.version_info < (3, 9))'
+for py in python3.14 python3.13 python3.12 python3.11 python3 python "py -3"; do
+  # word splitting on purpose, for "py -3"
+  if $py -c "$ok" >/dev/null 2>&1; then
+    exec $py "$here/../src/dove/__init__.py" "$@"
   fi
 done
 echo "dove: needs Python 3.9 or newer" >&2

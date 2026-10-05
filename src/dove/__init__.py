@@ -879,7 +879,7 @@ def short_path(path):
     if not Path(path).is_relative_to(HOME):
         return path
     rel = Path(path).relative_to(HOME)
-    return "~" if rel == Path() else f"~/{rel}"
+    return "~" if rel == Path() else f"~/{rel.as_posix()}"
 
 
 def show(results):
@@ -1007,7 +1007,20 @@ def show_chat(db, prefix, at, context, as_json):
 # ---- main ----
 
 
+def fancy_terminal(stream):
+    """A terminal that takes the picker and the progress line; not Windows yet."""
+    return stream.isatty() and os.name != "nt" and os.environ.get("TERM") != "dumb"
+
+
+def utf8_pipes():
+    # Windows pipes default to a legacy code page that can't print chat text
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty() and (stream.encoding or "").lower() not in ("utf-8", "utf8"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main():
+    utf8_pipes()
     ap = argparse.ArgumentParser(
         prog="dove",
         description="Find a past Claude Code or Codex chat from a vague description.",
@@ -1037,7 +1050,7 @@ def main():
     ap.add_argument("--config", type=Path, help=f"default {CONFIG_PATH}")
     args = ap.parse_args()
     global status
-    status = Status(sys.stderr.isatty() and not args.verbose and os.environ.get("TERM") != "dumb")
+    status = Status(fancy_terminal(sys.stderr) and not args.verbose)
     cfg = load_config(args.config or CONFIG_PATH, args.config is not None)
     query = " ".join(args.query).strip()
     if not query and not args.rebuild and not args.show:
@@ -1125,7 +1138,7 @@ def main():
     results.sort(key=lambda r: r["hits"][0]["time"], reverse=True)
     log(f"total {time.monotonic() - t0:.2f}s")
     status.clear()
-    interactive = sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    interactive = fancy_terminal(sys.stdin) and fancy_terminal(sys.stdout)
     if args.json:
         json.dump(results, sys.stdout, indent=2, ensure_ascii=False)
         print()
