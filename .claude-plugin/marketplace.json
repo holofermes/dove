@@ -1,0 +1,12 @@
+{
+  "name": "dove",
+  "description": "dove, a finder for past Claude Code and Codex chats",
+  "owner": { "name": "holofermes", "url": "https://github.com/holofermes" },
+  "plugins": [
+    {
+      "name": "dove",
+      "source": "./",
+      "description": "Find a past Claude Code or Codex chat from a vague description, whatever folder it was started in"
+    }
+  ]
+}
