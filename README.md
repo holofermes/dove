@@ -1,33 +1,49 @@
 # dove
 
-Find a past Claude Code or Codex chat from a loose description, whatever folder it was started in.
+*dove* is Italian for "where". Where was that chat?
+
+dove finds a past Claude Code or Codex chat from a loose description, whatever folder it was started in, and prints the command to resume it.
 
 ```
 dove that bug where the login page looped forever
-dove -k nginx 502                 # plain word search, no LLM
+dove -k nginx 502                 # word search, no LLM
 dove --json the docker cache thing | jq
 ```
 
-Prints the matching chats, newest first, each with the matching message and the command to resume it. Run inside Claude Code, it leaves out the current chat.
+## In Claude Code
 
-## How it works
+```
+/plugin marketplace add holofermes/dove
+/plugin install dove@dove
+```
 
-1. Indexes the text of every message (no tool output, no images) from `~/.claude/projects` and `~/.codex/sessions` into `~/.cache/dove/index.sqlite`. Each run only reads what was appended since the last one.
-2. An LLM turns the description into search terms, sqlite full-text search finds candidate messages, and the LLM picks the matches.
-3. If the LLM is unreachable, it falls back to plain word search and says so on stderr.
+Then say "dove it", or point at the past: "remember when we...", "like last time". Claude picks the search words, runs dove and reads the hits, so no LLM setup is needed. The plugin brings dove along and runs it with Python 3.9 or newer.
 
-## Requirements
-
-- [uv](https://docs.astral.sh/uv/)
-- An OpenAI-compatible chat endpoint without auth that supports a JSON schema `response_format`, such as a llama.cpp server. Requests carry `chat_template_kwargs: {"enable_thinking": false}`, which llama.cpp and vLLM understand.
-
-## Install
+## In Codex
 
 ```
 uv tool install git+https://github.com/holofermes/dove
 ```
 
-Copy `config.example.toml` to `~/.config/dove/config.toml` and set the endpoint and model. The config is required even for `-k`. Paths follow `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`.
+Copy `skills/dove-it` into `~/.agents/skills/`.
+
+## In a terminal
+
+```
+uv tool install git+https://github.com/holofermes/dove
+```
+
+Without an LLM, dove searches for the words you type. With one, it takes a loose description in any language: the LLM turns it into search words, then picks the matching chats from the hits. Set the endpoint in `~/.config/dove/config.toml`, see [config.example.toml](config.example.toml). It takes an OpenAI-compatible chat endpoint: a local llama.cpp, Ollama or LM Studio server, or a hosted API with a key.
+
+Each search sends the LLM your description, then about 30 short excerpts of matching messages with their dates, folders and chat titles. A local model keeps your chats on your machine.
+
+`dove --help` lists the filters and `--show`, which prints a chat.
+
+## How it works
+
+dove indexes the text of every message (no tool output, no images) from `~/.claude/projects` and `~/.codex/sessions` into a sqlite full-text index in `~/.cache/dove` that only you can read. Each run reads only what was added since the last one. `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the XDG folders are honored.
+
+Claude Code deletes chats older than 30 days by default. To keep more, raise [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) in `~/.claude/settings.json`.
 
 ## License
 

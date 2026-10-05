@@ -1,17 +1,23 @@
-# ~/.config/dove/config.toml
+# ~/.config/dove/config.toml, every key is optional
 
 [llm]
-# OpenAI-compatible endpoint without auth, such as a llama.cpp server
+# OpenAI-compatible chat endpoint, without it dove does word search only
 url = "http://localhost:8080/v1"
 model = "your-model"
+# api_key_env = "OPENAI_API_KEY"  # env var holding the key, for hosted APIs
 timeout = 60
+
+# added to every request, for options of your server
+[llm.extra_body]
+temperature = 0
+# chat_template_kwargs = { enable_thinking = false }  # llama.cpp, vLLM: skip thinking
 
 [search]
 results = 3      # chats returned, same as -n
 candidates = 30  # messages the LLM picks from
-per_chat = 3     # max candidate messages from one chat
+per_chat = 3     # max messages from one chat
 
-# remove a line to stop indexing that tool
-[sources]
-claude = "~/.claude/projects"
-codex = "~/.codex/sessions"
+# replaces the default folders, leave a tool out to stop indexing it
+# [sources]
+# claude = "~/.claude/projects"
+# codex = ["~/.codex/sessions", "~/.codex/archived_sessions"]
