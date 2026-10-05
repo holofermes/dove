@@ -857,8 +857,8 @@ def pick(cfg, query, chats, n, budget):
     for i in picks:
         if isinstance(i, int) and 1 <= i <= len(cands) and cands[i - 1][0] not in out:
             out.append(cands[i - 1][0])
-    # the picker often returns fewer than asked: fill up in relevance order
-    return (out + [c for c in chats if c not in out])[:n]
+    # the picker only returns chats it judged related: none means nothing matched
+    return out[:n]
 
 
 # ---- output ----
@@ -895,6 +895,23 @@ def show(results):
 
 def fit(text, width):
     return text if len(text) <= width else text[: max(width - 3, 0)] + "..."
+
+
+def read_key(fd, select):
+    """One keypress. An arrow arrives as Esc [ A; on a busy machine or a slow link its bytes
+    can trickle in, so keep reading until the sequence ends instead of guessing early."""
+    key = os.read(fd, 1)
+    if key != b"\x1b" or not select.select([fd], [], [], 0.2)[0]:
+        return key
+    key += os.read(fd, 1)
+    if key[-1:] not in (b"[", b"O"):
+        return key
+    while select.select([fd], [], [], 0.2)[0]:
+        c = os.read(fd, 1)
+        key += c
+        if c.isalpha() or c == b"~":
+            break
+    return key
 
 
 def choose(results, cur):
@@ -934,9 +951,7 @@ def choose(results, cur):
         sys.stdout.write("\033[?25l")
         draw()
         while True:
-            key = os.read(fd, 1)
-            if key == b"\x1b" and select.select([fd], [], [], 0.05)[0]:
-                key += os.read(fd, 2)
+            key = read_key(fd, select)
             if key in (b"\x1b[A", b"\x1bOA", b"k"):
                 cur = (cur - 1) % len(results)
             elif key in (b"\x1b[B", b"\x1bOB", b"j"):
@@ -1135,7 +1150,6 @@ def main():
                 "resume": resume_cmd({**c, "resume_session": newest}),
             }
         )
-    results.sort(key=lambda r: r["hits"][0]["time"], reverse=True)
     log(f"total {time.monotonic() - t0:.2f}s")
     status.clear()
     interactive = fancy_terminal(sys.stdin) and fancy_terminal(sys.stdout)
@@ -1146,8 +1160,7 @@ def main():
         print("nothing found", file=sys.stderr)
         sys.exit(1)
     elif interactive:
-        best = next(i for i, r in enumerate(results) if r["rank"] == 1)
-        chosen = choose(results, best)
+        chosen = choose(results, 0)
         if chosen:
             resume(chosen)
     else:
