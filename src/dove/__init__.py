@@ -869,8 +869,17 @@ def resume_cmd(c):
     source = c["source"]
     tool = "claude -r" if source == "claude" else "codex resume"
     cwd = c["cwd"]
-    cd = f"cd {shlex.quote(cwd)} && " if cwd and Path(cwd).is_dir() else ""
+    cd = f"cd {shell_path(cwd)} && " if cwd and Path(cwd).is_dir() else ""
     return f"{cd}{tool} {sid}"
+
+
+def shell_path(path):
+    """A path for a printed shell command, with ~ for the home folder: shorter, and it
+    keeps the user name out of screenshots. The ~/ stays unquoted so the shell expands it."""
+    p = Path(path)
+    if p != HOME and p.is_relative_to(HOME):
+        return "~/" + shlex.quote(p.relative_to(HOME).as_posix())
+    return shlex.quote(path)
 
 
 def short_path(path):
