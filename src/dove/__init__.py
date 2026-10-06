@@ -857,8 +857,8 @@ def pick(cfg, query, chats, n, budget):
     for i in picks:
         if isinstance(i, int) and 1 <= i <= len(cands) and cands[i - 1][0] not in out:
             out.append(cands[i - 1][0])
-    # the picker only returns chats it judged related: none means nothing matched
-    return out[:n]
+    # nothing picked means nothing matched; otherwise the best word matches follow the picks
+    return (out + [c for c in chats if c not in out])[:n] if out else []
 
 
 # ---- output ----
