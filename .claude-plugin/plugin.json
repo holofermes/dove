@@ -1,5 +1,6 @@
 {
   "name": "dove",
+  "version": "0.1.0",
   "description": "Find a past Claude Code or Codex chat from a vague description, whatever folder it was started in",
   "author": {
     "name": "holofermes",
