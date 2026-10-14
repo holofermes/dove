@@ -21,16 +21,22 @@ Then say "dove it", or point at the past: "remember when we...", "like last time
 
 ## In Codex
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
 ```
 uv tool install git+https://github.com/holofermes/dove
+git clone https://github.com/holofermes/dove /tmp/dove
+mkdir -p ~/.agents/skills
+cp -r /tmp/dove/skills/dove-it ~/.agents/skills/
 ```
-
-Copy `skills/dove-it` into `~/.agents/skills/`.
 
 ## In a terminal
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
 ```
 uv tool install git+https://github.com/holofermes/dove
+uv tool upgrade dove-cli          # later, to update
 ```
 
 Without an LLM, dove searches for the words you type. With one, it takes a loose description in any language: the LLM turns it into search words, then picks the matching chats from the hits. Set the endpoint in `~/.config/dove/config.toml`, see [config.example.toml](config.example.toml). It takes an OpenAI-compatible chat endpoint: a local llama.cpp, Ollama or LM Studio server, or a hosted API with a key.
