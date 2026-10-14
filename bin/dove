@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# the plugin puts this folder on PATH; run dove with the newest working Python 3.9+.
+# the plugin puts this folder on PATH; run dove with the newest working Python 3.11+.
 # Each candidate is tried for real: on Windows, python3 can be a Microsoft Store stub.
 here=$(dirname "$0")
-ok='import sys; sys.exit(sys.version_info < (3, 9))'
-for py in python3.14 python3.13 python3.12 python3.11 python3 python "py -3"; do
+# a Python built without sqlite3 or its full-text search can't run dove either
+ok='import sys, sqlite3; sqlite3.connect(":memory:").execute("create virtual table t using fts5(x)"); sys.exit(sys.version_info < (3, 11))'
+minors=()
+while read -r name; do
+  if [[ $name =~ ^python3\.([0-9]+)$ ]]; then minors[${BASH_REMATCH[1]}]=$name; fi
+done < <(compgen -c python3. || true)
+newest=()
+for minor in "${!minors[@]}"; do newest=("${minors[$minor]}" ${newest[@]+"${newest[@]}"}); done
+for py in ${newest[@]+"${newest[@]}"} python3 python "py -3"; do
   # word splitting on purpose, for "py -3"
   if $py -c "$ok" >/dev/null 2>&1; then
     exec $py "$here/../src/dove/__init__.py" "$@"
   fi
 done
-echo "dove: needs Python 3.9 or newer" >&2
+echo "dove: needs Python 3.11 or newer" >&2
 exit 1

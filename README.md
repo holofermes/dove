@@ -17,7 +17,7 @@ dove --json the docker cache thing | jq
 /plugin install dove@dove
 ```
 
-Then say "dove it", or point at the past: "remember when we...", "like last time". Claude picks the search words, runs dove and reads the hits, so no LLM setup is needed. The plugin brings dove along and runs it with Python 3.9 or newer. Tested on Linux; macOS and Windows are untested.
+Then say "dove it", or point at the past: "remember when we...", "like last time". Claude picks the search words, runs dove and reads the hits, so no LLM setup is needed. The plugin brings dove along and runs it with Python 3.11 or newer. Tested on Linux; macOS and Windows are untested.
 
 ## In Codex
 
