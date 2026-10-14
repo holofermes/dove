@@ -9,7 +9,7 @@ dove keeps a full-text index of the message text of every Claude Code and Codex 
 
 1. Turn what the user points at into 5 to 15 search terms: the names, commands, files, error messages, devices and places that chat would have used, plus plain synonyms. Chats are often in English even when the user writes in another language, so include English terms. Quote multi-word phrases.
 2. Run `dove -k --json -n 10 term term "two words"`. Each result is a chat with its best matching messages. The fields are listed at the end of `dove --help`; read them there rather than guessing. When the user hints at a project or a time, narrow with the filters in `dove --help`.
-3. Read around a promising hit with `dove --show <chat> --at <index>`, using the hit's own `chat` and `index`. To find something inside a long chat, give words instead of `--at`: `dove --show <chat> word word`. A hit is a lead, not proof. When chats disagree, the newest one usually has the final word.
+3. Read around a promising hit with `dove --show <chat> --at <index>`, using the hit's own `chat` and `index`. To find something inside a long chat, give words instead of `--at`: `dove --show <chat> word word`. Check a hit before trusting it. When chats disagree, the newest one usually has the final word.
 4. If nothing fits, search once more with different terms before saying so.
 
 When the user means a recent chat rather than a topic ("the previous chat", "what I was doing earlier"), run `dove --json` with no words for the chats worked in last, and add `--here` for this folder only.

@@ -35,9 +35,9 @@ CONNECT_TIMEOUT = 3
 SCAN_ROWS = 2000
 EXCERPT_TOKENS = 64
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-SLOW = 8
+SLOW = 8  # seconds before the progress line says why it may be slow
 LOCK_WAIT = 5  # seconds a search waits for another dove's update before going on
-BUILD_WAIT = 600
+BUILD_WAIT = 600  # seconds a first build or a rebuild waits for another dove's update
 
 DEFAULTS = {
     "llm": {"url": None, "model": None, "api_key_env": None, "timeout": 60, "extra_body": {}},
@@ -82,11 +82,12 @@ checks each one. Return an empty list only if nothing is related."""
 
 JSON_HELP = """--json prints a list of chats, best first, each with: rank, session, source, cwd,
 title, first and last (UTC), message_count, transcript (null when the file is gone),
-deleted (true when the chat can't be resumed), hits, continued_in and resume (the
-command that reopens the chat; for a deleted one, the dove --show command that prints
-what dove kept). hits are the matching messages, or with no words the last one typed,
-each with: chat (the chat or subagent that holds it, for --show), index (for --at),
-time, role (user, assistant or subagent) and excerpt.
+deleted (true when the chat can't be resumed), hits, continued_in (the newer chat that
+continues it, which resume opens, else null) and resume (the command that reopens the
+chat; for a deleted one, the dove --show command that prints what dove kept). hits are
+the matching messages, or with no words the last one typed, each with: chat (the chat
+or subagent that holds it, for --show), index (for --at), time, role (user, assistant
+or subagent) and excerpt.
 
 --show --json prints {chat, messages, subagents}. chat has the fields of a result
 except rank, hits and continued_in, plus subagent_of for a subagent. messages are
@@ -94,7 +95,7 @@ except rank, hits and continued_in, plus subagent_of for a subagent. messages ar
 
 
 def version():
-    """From pyproject.toml when run from the source, as the plugin does, else the install."""
+    """The version in pyproject.toml when run from the source folder, else the installed one."""
     pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
     try:
         with pyproject.open("rb") as f:
@@ -151,7 +152,7 @@ class Status:
             self.text = None
 
     def spin(self):
-        # Ctrl-C belongs to the main thread, which holds it while workers start
+        # Ctrl-C belongs to the main thread, which blocks it while workers start
         if hasattr(signal, "pthread_sigmask"):
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         frame = 0
@@ -186,8 +187,7 @@ def default_sources():
 
 
 def real(path):
-    """The path with symlinks resolved: a profile reached through a link is the same files,
-    and should be read as the same files."""
+    """The path with symlinks resolved, so a profile reached through a link is read once."""
     try:
         return path.resolve()
     except (OSError, RuntimeError):
@@ -195,7 +195,7 @@ def real(path):
 
 
 def is_dir(path):
-    # a folder that can't be read counts as missing, as it would without the permission error
+    # a folder that can't be read counts as missing
     try:
         return path.is_dir()
     except OSError:
@@ -618,35 +618,35 @@ def is_locked(e):
 
 def open_index(cfg, rebuild):
     """Open the index and bring it up to date, rebuilding it once if it is unreadable."""
-    try:
-        return wait_and_update(cfg, rebuild, LOCK_WAIT)
-    except OSError as e:
-        reason = e.strerror or str(e)
-    except sqlite3.DatabaseError as e:
-        if is_locked(e):
-            # a search goes on with the index as it is; a first build or a rebuild waits
-            found = None if rebuild else stale("another dove is updating it")
-            if found:
-                return found
-            status.step("waiting for another dove to finish updating the index", always=True)
-            try:
-                return wait_and_update(cfg, rebuild, BUILD_WAIT)
-            except sqlite3.OperationalError as e:
-                if not is_locked(e):
-                    raise
-                die(f"another dove has held the index for {BUILD_WAIT // 60} minutes")
-        if is_corrupt(e):
-            warn(f"index unreadable ({e}), rebuilding")
-            for f in index_files():
-                f.unlink(missing_ok=True)
-            return wait_and_update(cfg, True, BUILD_WAIT)
-        if not is_readonly(e):
-            raise
-        reason = str(e)
-    found = None if rebuild else stale(reason)
-    if found:
-        return found
-    die(f"can't write the index in {INDEX_PATH.parent}: {reason}")
+    wait = LOCK_WAIT
+    while True:
+        try:
+            return wait_and_update(cfg, rebuild, wait)
+        except OSError as e:
+            reason = e.strerror or str(e)
+        except sqlite3.DatabaseError as e:
+            if is_locked(e) and wait == BUILD_WAIT:
+                die("the index is still locked by another dove; try again when it finishes")
+            if is_locked(e):
+                # a search goes on with the index as it is; a first build or a rebuild waits
+                found = None if rebuild else stale("another dove is updating it")
+                if found:
+                    return found
+                status.step("waiting for another dove to finish updating the index", always=True)
+                wait = BUILD_WAIT
+                continue
+            if is_corrupt(e):
+                warn(f"index unreadable ({e}), rebuilding")
+                for f in index_files():
+                    f.unlink(missing_ok=True)
+                return wait_and_update(cfg, True, BUILD_WAIT)
+            if not is_readonly(e):
+                raise
+            reason = str(e)
+        found = None if rebuild else stale(reason)
+        if found:
+            return found
+        die(f"can't write the index in {INDEX_PATH.parent}: {reason}")
 
 
 def wait_and_update(cfg, rebuild, seconds):
@@ -678,6 +678,7 @@ def read_only():
         try:
             db = sqlite3.connect(f"{uri}?{mode}", uri=True)
             if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                db.close()
                 return None
             db.execute("SELECT count(*) FROM sessions").fetchone()
             return db
@@ -714,8 +715,8 @@ def update(db, cfg, rebuild):
                 if stmt.strip():
                     db.execute(stmt)
         elif rebuild:
-            # chats whose transcripts are gone live only here now, so they stay, and so do
-            # those of another profile, which only its own run can read again
+            # chats whose transcripts are gone, and those of other profiles, stay: this run
+            # can't read them again
             status.step("clearing the index for the rebuild")
             folders, histories = scope(cfg)
             paths = [
@@ -724,7 +725,7 @@ def update(db, cfg, rebuild):
                 if (path in histories or any(path.startswith(f) for f in folders))
                 and Path(path).exists()
             ]
-            # a history may hold fewer prompts than were kept from it: read it again on top
+            # a history may have been trimmed: read it again, keeping the prompts already stored
             for path in filter(is_history, paths):
                 db.execute("DELETE FROM files WHERE path = ?", (path,))
             forget_paths(db, [p for p in paths if not is_history(p)])
@@ -769,9 +770,8 @@ def refresh(db, cfg, rebuild):
         if offset == 0 and old and not is_history(key):
             forget_path(db, key)
         jobs.append((source, key, offset, st.st_size, st.st_mtime_ns))
-    # files gone from disk stay: a chat its tool deleted lives only here now, and one of
-    # another profile or a folder left out of the config comes back when read again. A chat
-    # whose holding copy is gone is read again from a copy that is left
+    # the chats of files gone from disk or left out of this config stay, as a deleted chat
+    # lives only here. A chat stored from a copy that is now gone is read again from another
     queued = {job[1] for job in jobs}
     others = db.execute(
         "SELECT c.path, s.path FROM copies c JOIN sessions s ON s.id = c.session "
@@ -800,8 +800,8 @@ def refresh(db, cfg, rebuild):
     stats = {key: (size, mtime) for _, key, _, size, mtime in jobs}
     work = sorted((j[:3] for j in jobs), key=lambda j: -stats[j[1]][0])
     if len(work) > 4:
-        # Ctrl-C goes to the whole process group: the workers ignore it and leave it to this
-        # process, which holds it while they start so none is caught half made
+        # Ctrl-C goes to the whole process group. The workers ignore it, and this process
+        # blocks it while they start so none gets it before it can ignore it
         pool = None
         try:
             with sigint_held():
@@ -889,8 +889,8 @@ def store_transcript(db, source, key, start, size, meta, msgs, ids):
         held, same = file_size(row[2]), same_file(row[2], key)
         if held is not None and not same and size <= held:
             # the same chat in two folders, as in a backup or a copied profile: the larger
-            # copy holds it. This one is read whole whenever it changes, to see whether it
-            # has grown past the other
+            # copy is the one stored. This one is read whole whenever it changes, to see
+            # whether it has grown past the other
             db.execute("UPDATE files SET offset = 0 WHERE path = ?", (key,))
             return
         if start:
@@ -1066,7 +1066,7 @@ def has_hits(db, term):
 def fix_typos(db, terms, log):
     """Add the closest indexed word for any word that appears nowhere.
 
-    Common words are left out: a fix like insta -> install adds noise, not a match."""
+    Common words are left out, as a fix to one would match too many chats."""
     out = list(terms)
     common = db.execute("SELECT count(*) FROM meta").fetchone()[0] // 50
     for term in terms:
@@ -1148,13 +1148,18 @@ def main_chat(db, sid):
     return row[0] if row else sid
 
 
+def like_literal(text):
+    """The text for LIKE ? ESCAPE '\\', with % and _ matched as they are."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def filters(flt, ts_column):
     where, params = ["sessions.headless = 0"], []
     folders, histories = flt["scope"]
     tests = ["substr(copies.path, 1, ?) = ?"] * len(folders)
     tests.append(f"copies.path IN ({','.join('?' * len(histories))})")
     # a chat counts when any copy of it is in a folder this config reads: one copied into a
-    # second profile is held by one copy but found through either
+    # second profile is stored once but found through either
     where.append(
         "EXISTS (SELECT 1 FROM copies WHERE copies.session = sessions.id AND "
         f"({' OR '.join(tests)}))"
@@ -1166,8 +1171,8 @@ def filters(flt, ts_column):
         where.append("sessions.source = ?")
         params.append(flt["source"])
     if flt.get("folder"):
-        where.append("sessions.cwd LIKE ?")
-        params.append(f"%{flt['folder']}%")
+        where.append("sessions.cwd LIKE ? ESCAPE '\\'")
+        params.append(f"%{like_literal(flt['folder'])}%")
     if flt.get("here"):
         here = flt["here"].rstrip(os.sep) or os.sep
         under = here if here.endswith(os.sep) else here + os.sep
@@ -1323,8 +1328,8 @@ def resumable(db, sid, scope):
 
 
 def target(db, sid, later, scope):
-    """The chat to resume and whether there is none: the newest chat holding the message that
-    can be opened, else the chat itself."""
+    """The newest chat that continues this one and can be opened, else this one if it can,
+    with False; when none can be opened, this one with True."""
     for s in (*later, sid):
         if resumable(db, s, scope):
             return s, False
@@ -1515,10 +1520,12 @@ def resume_cmd(c):
 
 
 def shell_path(path):
-    """A path for a printed shell command, with ~ for the home folder: shorter, and it
-    keeps the user name out of screenshots. The ~/ stays unquoted so the shell expands it."""
+    """A path for a printed shell command, with ~ for the home folder. The ~ stays unquoted so
+    the shell expands it."""
     p = Path(path)
-    if p != HOME and p.is_relative_to(HOME):
+    if p == HOME:
+        return "~"
+    if p.is_relative_to(HOME):
         return "~/" + shlex.quote(p.relative_to(HOME).as_posix())
     return shlex.quote(path)
 
@@ -1672,8 +1679,8 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
     ids = [
         s
         for (s,) in db.execute(
-            "SELECT id FROM sessions WHERE id LIKE ? AND headless = 0 LIMIT 5",
-            (prefix.replace("%", "") + "%",),
+            "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' AND headless = 0 LIMIT 5",
+            (like_literal(prefix) + "%",),
         )
     ]
     if not ids:
@@ -1696,8 +1703,7 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
             )
         }
         if not found:
-            print(f"nothing found in {sid}", file=sys.stderr)
-            sys.exit(1)
+            die(f"nothing found in {sid}")
         near = {seq + d for seq in found for d in range(-context, context + 1)}
         rows = [r for r in rows if r[0] in near]
     elif at is not None:
@@ -1749,7 +1755,7 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
 
 
 def fancy_terminal(stream):
-    """A terminal that takes the picker and the progress line; not Windows yet."""
+    """A terminal that takes the picker and the progress line, off on Windows."""
     return stream.isatty() and os.name != "nt" and os.environ.get("TERM") != "dumb"
 
 
@@ -1785,7 +1791,7 @@ def main():
     ap.add_argument("--since", metavar="DATE", help="only messages from DATE on, as YYYY-MM-DD")
     ap.add_argument("--source", choices=("claude", "codex"), help="only chats of one tool")
     ap.add_argument(
-        "--role", choices=("user", "assistant", "subagent"), help="only messages of one side"
+        "--role", choices=("user", "assistant", "subagent"), help="only messages from one role"
     )
     ap.add_argument(
         "--show",
@@ -1822,8 +1828,8 @@ def main():
         ap.error("-n must be at least 1")
     if args.at is not None and args.show is None:
         ap.error("--at needs --show")
-    if args.context is not None and args.show is None:
-        ap.error("-C needs --show")
+    if args.context is not None and (args.show is None or (args.at is None and not query)):
+        ap.error("-C needs --show with --at or words")
     if args.show == "":
         ap.error("--show needs a chat id")
     if args.at is not None and query:
