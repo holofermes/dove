@@ -5,13 +5,17 @@ description: Searches the user's past Claude Code and Codex chats on this machin
 
 # dove-it
 
-dove keeps a full-text index of the message text of every Claude Code and Codex chat on this machine. You choose the search words and judge the hits; dove does the lookup.
+dove keeps a full-text index of the message text of every Claude Code and Codex chat on this machine, their subagents included. You choose the search words and judge the hits; dove does the lookup.
 
 1. Turn what the user points at into 5 to 15 search terms: the names, commands, files, error messages, devices and places that chat would have used, plus plain synonyms. Chats are often in English even when the user writes in another language, so include English terms. Quote multi-word phrases.
-2. Run `dove -k --json -n 10 term term "two words"`. Each result is a chat with its best matching messages and their index. When the user hints at a project or a time, narrow with the filters in `dove --help`.
-3. Read around a promising hit with `dove --show <session> --at <index>`, or the whole chat without `--at`. A hit is a lead, not proof. When chats disagree, the newest one usually has the final word.
+2. Run `dove -k --json -n 10 term term "two words"`. Each result is a chat with its best matching messages. The fields are listed at the end of `dove --help`; read them there rather than guessing. When the user hints at a project or a time, narrow with the filters in `dove --help`.
+3. Read around a promising hit with `dove --show <chat> --at <index>`, using the hit's own `chat` and `index`. To find something inside a long chat, give words instead of `--at`: `dove --show <chat> word word`. A hit is a lead, not proof. When chats disagree, the newest one usually has the final word.
 4. If nothing fits, search once more with different terms before saying so.
 
-Tell the user which chat it was and give its resume command from the results. The chat you are in never shows up in the results.
+When the user means a recent chat rather than a topic ("the previous chat", "what I was doing earlier"), run `dove --json` with no words for the chats worked in last, and add `--here` for this folder only.
 
-If `dove` is not on the PATH, it installs with `uv tool install git+https://github.com/holofermes/dove`.
+Tell the user which chat it was and give its `resume` command from the results. A chat marked `deleted` can't be resumed: its `resume` is the `dove --show` that prints what dove kept. The chat you are in never shows up in the results.
+
+dove writes its index in `~/.cache/dove`. When it says it can't update the index, it searched the index as of the time it prints, so newer chats are missing.
+
+If `dove` is not on the PATH, it installs with `uv tool install git+https://github.com/holofermes/dove`. If dove fails or its output doesn't match `dove --help`, tell the user what broke and what you saw, and fall back to searching the transcripts in `~/.claude/projects` and `~/.codex/sessions` directly.

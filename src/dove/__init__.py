@@ -1,33 +1,42 @@
 """dove: find a past Claude Code or Codex chat from a vague description."""
 
 import argparse
+import contextlib
 import difflib
 import hashlib
 import http.client
+import itertools
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import sys
 import threading
 import time
+import tomllib
+import unicodedata
 from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 HOME = Path.home()
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "dove" / "config.toml"
 INDEX_PATH = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "dove" / "index.sqlite"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 UUID_LEN = 36
+HISTORY = "history.jsonl"
+SLASH_COMMAND = re.compile(r"/[\w:-]+(\s|$)")
 CONNECT_TIMEOUT = 3
 SCAN_ROWS = 2000
 EXCERPT_TOKENS = 64
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SLOW = 8
+LOCK_WAIT = 5  # seconds a search waits for another dove's update before going on
+BUILD_WAIT = 600
 
 DEFAULTS = {
     "llm": {"url": None, "model": None, "api_key_env": None, "timeout": 60, "extra_body": {}},
@@ -41,7 +50,8 @@ NOISE_TAGS = (
     "user_shell_command|codex_internal_context|turn_aborted|INSTRUCTIONS"
 )
 NOISE_BLOCK = re.compile(rf"<({NOISE_TAGS})\b[^>]*>.*?</\1>", re.S)
-IMAGE_TAG = re.compile(r"</?image\b[^>]*>")
+WRAPPER_TAG = re.compile(r"</?(image|pasted_content)\b[^>]*>")
+PASTED = re.compile(r"\[Pasted text #(\d+)[^\]]*\]")
 CWD_TAG = re.compile(r"<cwd>([^<]+)</cwd>")
 WORD = re.compile(r"\w+(?:[.\-]\w+)*")
 
@@ -69,8 +79,40 @@ an excerpt. Return the numbers of up to {n} candidates that could be what the us
 different chats, best first. Include near matches rather than returning fewer, since the reader \
 checks each one. Return an empty list only if nothing is related."""
 
+JSON_HELP = """--json prints a list of chats, best first, each with: rank, session, source, cwd,
+title, first and last (UTC), message_count, transcript (null when the file is gone),
+deleted (true when the chat can't be resumed), hits, continued_in and resume (the
+command that reopens the chat; for a deleted one, the dove --show command that prints
+what dove kept). hits are the matching messages, or with no words the last one typed,
+each with: chat (the chat or subagent that holds it, for --show), index (for --at),
+time, role (user, assistant or subagent) and excerpt.
+
+--show --json prints {chat, messages, subagents}. chat has the fields of a result
+except rank, hits and continued_in, plus subagent_of for a subagent. messages are
+{index, time, role, text}; subagents are {chat, title, message_count}."""
+
+
+def version():
+    """From pyproject.toml when run from the source, as the plugin does, else the install."""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    try:
+        with pyproject.open("rb") as f:
+            project = tomllib.load(f)["project"]
+        if project.get("name") == "dove-cli":
+            return project["version"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        pass
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as installed
+
+    try:
+        return installed("dove-cli")
+    except PackageNotFoundError:
+        return "unknown"
+
 
 def die(msg):
+    status.clear()
     print(f"dove: {msg}", file=sys.stderr)
     sys.exit(1)
 
@@ -108,6 +150,9 @@ class Status:
             self.text = None
 
     def spin(self):
+        # Ctrl-C belongs to the main thread, which holds it while workers start
+        if hasattr(signal, "pthread_sigmask"):
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         frame = 0
         while True:
             time.sleep(0.1)
@@ -134,9 +179,71 @@ def default_sources():
     claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     codex = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
     return {
-        "claude": [claude / "projects"],
-        "codex": [codex / "sessions", codex / "archived_sessions"],
+        "claude": [real(claude / "projects")],
+        "codex": [real(codex / "sessions"), real(codex / "archived_sessions")],
     }
+
+
+def real(path):
+    """The path with symlinks resolved: a profile reached through a link is the same files,
+    and should be read as the same files."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def is_dir(path):
+    # a folder that can't be read counts as missing, as it would without the permission error
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def history_files(cfg):
+    """The prompt histories next to the chat folders: every prompt typed, with its chat id,
+    kept after the chat's transcript is gone."""
+    found = {}
+    for source, roots in cfg["sources"].items():
+        for root in roots:
+            path = root.parent / HISTORY
+            if is_file(path):
+                found[path] = source
+    return found
+
+
+def check_config(path, cfg):
+    llm = cfg["llm"]
+    for key in ("url", "model", "api_key_env"):
+        if llm[key] is not None and not isinstance(llm[key], str):
+            die(f"{path}: [llm] {key} must be a string")
+    if llm["url"]:
+        u = urlsplit(llm["url"])
+        try:
+            port = u.port
+        except ValueError:
+            port = -1
+        if u.scheme not in ("http", "https") or not u.hostname or port == -1:
+            die(f"{path}: [llm] url must look like http://localhost:8080/v1, not {llm['url']!r}")
+    timeout = llm["timeout"]
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        die(f"{path}: [llm] timeout must be a number of seconds")
+    if not isinstance(llm["extra_body"], dict):
+        die(f"{path}: [llm] extra_body must be a table")
+    if bool(llm["url"]) != bool(llm["model"]):
+        die(f"{path}: [llm] needs both url and model")
+    for key in DEFAULTS["search"]:
+        value = cfg["search"][key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            die(f"{path}: [search] {key} must be a positive number")
 
 
 def load_config(path, explicit):
@@ -145,11 +252,6 @@ def load_config(path, explicit):
     if not path.exists():
         if explicit:
             die(f"no config at {path}")
-        return cfg
-    try:
-        import tomllib
-    except ImportError:
-        warn(f"reading {path} needs Python 3.11 or newer, using the defaults")
         return cfg
     with path.open("rb") as f:
         try:
@@ -166,18 +268,25 @@ def load_config(path, explicit):
                 die(f"{path}: unknown key {key} in [{section}]")
             cfg[section][key] = value
     if "sources" in user:
+        if not isinstance(user["sources"], dict):
+            die(f"{path}: sources must be a [sources] section")
         cfg["sources"] = {}
         for name, value in user["sources"].items():
             if name not in ("claude", "codex"):
                 die(f"{path}: unknown source {name}, use claude or codex")
             paths = [value] if isinstance(value, str) else value
-            cfg["sources"][name] = [Path(p).expanduser() for p in paths]
-    llm = cfg["llm"]
-    if bool(llm["url"]) != bool(llm["model"]):
-        die(f"{path}: [llm] needs both url and model")
-    for key in DEFAULTS["search"]:
-        if not isinstance(cfg["search"][key], int) or cfg["search"][key] < 1:
-            die(f"{path}: [search] {key} must be a positive number")
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                die(f"{path}: [sources] {name} must be a folder or a list of folders")
+            try:
+                cfg["sources"][name] = [real(Path(p).expanduser()) for p in paths]
+            except RuntimeError as e:
+                die(f"{path}: [sources] {name}: {e}")
+            for folder in cfg["sources"][name]:
+                if not folder.is_absolute():
+                    die(f"{path}: [sources] {name} needs full paths, like ~/.claude/projects")
+        if not any(cfg["sources"].values()):
+            die(f"{path}: [sources] lists no folders")
+    check_config(path, cfg)
     return cfg
 
 
@@ -185,7 +294,7 @@ def load_config(path, explicit):
 
 
 def clean(text):
-    text = IMAGE_TAG.sub("", NOISE_BLOCK.sub("", text)).strip()
+    text = WRAPPER_TAG.sub("", NOISE_BLOCK.sub("", text)).strip()
     # Codex sends AGENTS.md to the model as a user message
     if text.startswith("# AGENTS.md instructions"):
         return ""
@@ -224,17 +333,21 @@ def parse_claude(raw, meta, msgs):
     rec = json.loads(raw)
     kind = rec.get("type")
     if kind == "custom-title" and rec.get("customTitle"):
-        meta["title"], meta["custom_title"] = rec["customTitle"], True
+        meta["title"], meta["custom_title"] = string(rec["customTitle"]), True
         return
     if kind == "ai-title" and rec.get("aiTitle") and not meta["custom_title"]:
-        meta["title"] = rec["aiTitle"]
+        meta["title"] = string(rec["aiTitle"])
         return
     if kind not in ("user", "assistant"):
         return
-    if rec.get("isMeta") or rec.get("isSidechain") or rec.get("isCompactSummary"):
+    if rec.get("isMeta") or rec.get("isCompactSummary"):
         return
+    # a subagent's own transcript is all sidechain; in a main chat, sidechains are noise
+    if rec.get("isSidechain") and not meta["parent"]:
+        return
+    role = "subagent" if meta["parent"] else kind
     text = block_text((rec.get("message") or {}).get("content"))
-    add_msg(meta, msgs, rec.get("timestamp"), kind, clean(text), rec.get("cwd"))
+    add_msg(meta, msgs, rec.get("timestamp"), role, clean(text), rec.get("cwd"))
 
 
 def parse_queued(rec, meta, msgs):
@@ -259,7 +372,7 @@ def parse_codex(raw, meta, msgs):
         rec = json.loads(raw)
         if rec.get("type") == "session_meta":
             payload = rec.get("payload") or {}
-            meta["cwd"] = meta["cwd"] or payload.get("cwd")
+            meta["cwd"] = meta["cwd"] or string(payload.get("cwd"))
             if payload.get("originator") == "codex_exec":
                 meta["headless"] = True
         return
@@ -292,12 +405,25 @@ def codex_message(item, ts, meta, msgs):
     )
     if not meta["cwd"]:
         found = CWD_TAG.search(text)
-        meta["cwd"] = found.group(1).strip() if found else None
+        meta["cwd"] = string(found.group(1).strip()) if found else None
     add_msg(meta, msgs, ts, role, clean(text), None)
 
 
+def string(value):
+    """A field as text: anything but a string counts as missing, and lone surrogates, which
+    some transcripts carry, become ? since sqlite can't store them."""
+    if not isinstance(value, str):
+        return None
+    return value.encode("utf-8", "replace").decode("utf-8")
+
+
 def add_msg(meta, msgs, ts, role, text, cwd):
+    text, ts, cwd = string(text), string(ts), string(cwd)
     if not text or not ts:
+        return
+    try:
+        parse_ts(ts)
+    except ValueError:
         return
     meta["cwd"] = meta["cwd"] or cwd
     if role == "user" and not meta["first_user"]:
@@ -305,12 +431,65 @@ def add_msg(meta, msgs, ts, role, text, cwd):
     msgs.append((text, ts, role))
 
 
+def parse_history(source, path, raw, prompts):
+    """One line of a prompt history: Claude Code's has the folder, Codex's only the chat."""
+    rec = json.loads(raw)
+    if source == "claude":
+        sid, text, cwd = rec.get("sessionId"), rec.get("display"), rec.get("project")
+        ts = rec.get("timestamp", 0) / 1000
+        if isinstance(text, str):
+            text = unpaste(path, text, rec.get("pastedContents") or {})
+    else:
+        sid, text, cwd, ts = rec.get("session_id"), rec.get("text"), None, rec.get("ts", 0)
+    if not isinstance(sid, str) or not isinstance(text, str) or SLASH_COMMAND.match(text):
+        return
+    text = clean(text)
+    if text and ts:
+        iso = datetime.fromtimestamp(ts, UTC).isoformat(timespec="milliseconds")
+        prompts.append((sid, text, iso.replace("+00:00", "Z"), cwd))
+
+
+def unpaste(path, text, pasted):
+    """Put pasted text back in place of its [Pasted text #N] stand-in; long pastes live in
+    the paste cache by hash."""
+
+    def content(m):
+        item = pasted.get(m.group(1)) or {}
+        if isinstance(item.get("content"), str):
+            return item["content"]
+        if isinstance(item.get("contentHash"), str):
+            cached = Path(path).parent / "paste-cache" / f"{item['contentHash']}.txt"
+            try:
+                return cached.read_text(errors="replace")
+            except OSError:
+                pass
+        return m.group(0)
+
+    return PASTED.sub(content, text)
+
+
+def subagent_parent(path):
+    """The chat a subagent ran in: <chat>/subagents/[workflows/<run>/]agent-<id>.jsonl"""
+    parts = Path(path).parts
+    if "subagents" not in parts:
+        return None
+    return parts[len(parts) - 1 - parts[::-1].index("subagents") - 1]
+
+
+def is_history(path):
+    return Path(path).name == HISTORY
+
+
 def scan(job):
     """Parse a session file from a byte offset up to its last complete line."""
     source, path, offset = job
-    with open(path, "rb") as f:
-        f.seek(offset)
-        data = f.read()
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        # unreadable now; with no record of it, the next run tries again
+        return source, path, offset, offset, None, None
     end = data.rfind(b"\n") + 1
     meta = {
         "cwd": None,
@@ -319,20 +498,31 @@ def scan(job):
         "first_user": None,
         "headless": False,
         "start": None,
+        "parent": subagent_parent(path) if source == "claude" else None,
     }
+    if meta["parent"]:
+        try:
+            info = json.loads(Path(path).with_suffix(".meta.json").read_text())
+            meta["title"] = string(info.get("description")) or None
+        except (OSError, ValueError, AttributeError):
+            pass
     msgs = []
-    parse = parse_claude if source == "claude" else parse_codex
     for raw in data[:end].split(b"\n"):
         if raw:
             try:
-                parse(raw, meta, msgs)
-            except (json.JSONDecodeError, AttributeError, TypeError):
+                if is_history(path):
+                    parse_history(source, path, raw, msgs)
+                elif source == "claude":
+                    parse_claude(raw, meta, msgs)
+                else:
+                    parse_codex(raw, meta, msgs)
+            except (ValueError, AttributeError, TypeError, OverflowError, OSError):
                 continue
     return source, path, offset, offset + end, meta, msgs
 
 
 def session_id(path):
-    # both tools end the transcript file name with the session UUID
+    # both tools end the transcript file name with the session UUID; a subagent's is agent-<id>
     return Path(path).stem[-UUID_LEN:]
 
 
@@ -340,13 +530,24 @@ def list_files(cfg):
     files = []
     for source, roots in cfg["sources"].items():
         for root in roots:
-            if not root.is_dir():
+            if not is_dir(root):
                 continue
             if source == "claude":
                 files += [(source, p) for p in root.glob("*/*.jsonl")]
+                files += [(source, p) for p in root.glob("*/*/subagents/**/agent-*.jsonl")]
             else:
                 files += [(source, p) for p in root.rglob("rollout-*.jsonl")]
-    return files
+    files += [(source, p) for p, source in history_files(cfg).items()]
+    # a folder listed twice is read once
+    return list(dict.fromkeys(files))
+
+
+def scope(cfg):
+    """The folders and prompt histories of this config: results come only from these, so
+    another profile's chats or a folder left out of the config stay out."""
+    roots = [root for roots in cfg["sources"].values() for root in roots]
+    folders = sorted({str(root).rstrip(os.sep) + os.sep for root in roots})
+    return folders, sorted({str(root.parent / HISTORY) for root in roots})
 
 
 def msg_key(ts, role, text):
@@ -357,8 +558,13 @@ def msg_key(ts, role, text):
 
 SCHEMA = f"""
 CREATE TABLE files(path TEXT PRIMARY KEY, size INT, mtime INT, offset INT);
+CREATE TABLE copies(session TEXT, path TEXT, PRIMARY KEY(session, path));
+CREATE INDEX copies_path ON copies(path);
 CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, path TEXT, cwd TEXT, title TEXT,
-    custom_title INT, first_user TEXT, first_ts TEXT, last_ts TEXT, messages INT, headless INT);
+    custom_title INT, first_user TEXT, first_ts TEXT, last_ts TEXT, messages INT, headless INT,
+    parent TEXT);
+CREATE INDEX sessions_path ON sessions(path);
+CREATE INDEX sessions_parent ON sessions(parent);
 CREATE TABLE meta(id INTEGER PRIMARY KEY, session TEXT, seq INT, ts TEXT, role TEXT, key INT);
 CREATE INDEX meta_session ON meta(session, seq);
 CREATE INDEX meta_key ON meta(key);
@@ -368,19 +574,19 @@ CREATE VIRTUAL TABLE chats USING fts5(text, tokenize='porter unicode61');
 CREATE VIRTUAL TABLE vocab USING fts5vocab(msgs, row);
 PRAGMA user_version={SCHEMA_VERSION};
 """
-TABLES = ("files", "sessions", "meta", "links", "msgs", "chats", "vocab")
+TABLES = ("files", "copies", "sessions", "meta", "links", "msgs", "chats", "vocab")
 
 
 def index_files():
     return [INDEX_PATH.with_name(INDEX_PATH.name + s) for s in ("", "-wal", "-shm")]
 
 
-def connect():
+def connect(wait):
     INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
     INDEX_PATH.parent.chmod(0o700)
     old = os.umask(0o077)
     try:
-        db = sqlite3.connect(INDEX_PATH, timeout=600, isolation_level=None)
+        db = sqlite3.connect(INDEX_PATH, timeout=wait, isolation_level=None)
         db.execute("PRAGMA journal_mode=WAL")
     finally:
         os.umask(old)
@@ -395,32 +601,124 @@ def is_corrupt(e):
     return "malformed" in str(e) or "not a database" in str(e)
 
 
-def open_index(cfg, rebuild, log):
+def is_readonly(e):
+    return any(s in str(e) for s in ("readonly", "unable to open", "disk I/O", "is full"))
+
+
+def is_locked(e):
+    return "locked" in str(e)
+
+
+def open_index(cfg, rebuild):
     """Open the index and bring it up to date, rebuilding it once if it is unreadable."""
     try:
-        db = connect()
-        return db, update(db, cfg, rebuild)
+        return wait_and_update(cfg, rebuild, LOCK_WAIT)
+    except OSError as e:
+        reason = e.strerror or str(e)
     except sqlite3.DatabaseError as e:
-        if not is_corrupt(e):
+        if is_locked(e):
+            # a search goes on with the index as it is; a first build or a rebuild waits
+            found = None if rebuild else stale("another dove is updating it")
+            if found:
+                return found
+            status.step("waiting for another dove to finish updating the index", always=True)
+            try:
+                return wait_and_update(cfg, rebuild, BUILD_WAIT)
+            except sqlite3.OperationalError as e:
+                if not is_locked(e):
+                    raise
+                die(f"another dove has held the index for {BUILD_WAIT // 60} minutes")
+        if is_corrupt(e):
+            warn(f"index unreadable ({e}), rebuilding")
+            for f in index_files():
+                f.unlink(missing_ok=True)
+            return wait_and_update(cfg, True, BUILD_WAIT)
+        if not is_readonly(e):
             raise
-        warn(f"index unreadable ({e}), rebuilding")
-    for f in index_files():
-        f.unlink(missing_ok=True)
-    db = connect()
-    return db, update(db, cfg, True)
+        reason = str(e)
+    found = None if rebuild else stale(reason)
+    if found:
+        return found
+    die(f"can't write the index in {INDEX_PATH.parent}: {reason}")
+
+
+def wait_and_update(cfg, rebuild, seconds):
+    """Bring the index up to date, waiting up to seconds for another dove's update. The wait
+    goes in one-second steps: Ctrl-C can't get through sqlite's own wait."""
+    deadline = time.monotonic() + seconds
+    while True:
+        db = None
+        try:
+            db = connect(1)
+            return db, update(db, cfg, rebuild)
+        except sqlite3.OperationalError as e:
+            if db:
+                db.close()
+            if not is_locked(e) or time.monotonic() >= deadline:
+                raise
+
+
+def read_only():
+    """The index opened for reading, or None when it is missing or from another version."""
+    try:
+        if not INDEX_PATH.exists():
+            return None
+    except OSError:
+        return None
+    uri = INDEX_PATH.resolve().as_uri()
+    # read-only WAL needs the -shm file; immutable reads the main file as it is
+    for mode in ("mode=ro", "immutable=1"):
+        try:
+            db = sqlite3.connect(f"{uri}?{mode}", uri=True)
+            if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                return None
+            db.execute("SELECT count(*) FROM sessions").fetchone()
+            return db
+        except sqlite3.DatabaseError:
+            continue
+    return None
+
+
+def stale(reason):
+    """Search the index as it is when it can't be written, as in an agent's sandbox."""
+    db = read_only()
+    if not db:
+        return None
+    try:
+        updated = max(f.stat().st_mtime for f in index_files() if f.exists())
+        last = datetime.fromtimestamp(updated).strftime("%Y-%m-%d %H:%M")
+    except OSError:
+        last = "its last update"
+    warn(f"can't update the index in {INDEX_PATH.parent} ({reason}), searching it as of {last}")
+    return db, 0
 
 
 def update(db, cfg, rebuild):
     # one writer at a time; readers keep working thanks to WAL
     db.execute("BEGIN IMMEDIATE")
     try:
-        if rebuild or db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            die(f"the index in {INDEX_PATH.parent} is from a newer dove, update this one")
+        if version != SCHEMA_VERSION:
             for t in TABLES:
                 db.execute(f"DROP TABLE IF EXISTS {t}")
             for stmt in SCHEMA.split(";"):
                 if stmt.strip():
                     db.execute(stmt)
-        changed = refresh(db, cfg)
+        elif rebuild:
+            # chats whose transcripts are gone live only here now, so they stay, and so do
+            # those of another profile, which only its own run can read again
+            status.step("clearing the index for the rebuild")
+            folders, histories = scope(cfg)
+            paths = [
+                path
+                for (path,) in db.execute("SELECT path FROM files").fetchall()
+                if (path in histories or any(path.startswith(f) for f in folders))
+                and Path(path).exists()
+            ]
+            forget_paths(db, paths)
+        changed = refresh(db, cfg, rebuild)
         db.execute("COMMIT")
     except BaseException:
         if db.in_transaction:
@@ -429,29 +727,60 @@ def update(db, cfg, rebuild):
     return changed
 
 
-def refresh(db, cfg):
-    known = {p: (s, m, o) for p, s, m, o in db.execute("SELECT * FROM files")}
-    jobs, seen = [], set()
+@contextlib.contextmanager
+def sigint_held():
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def refresh(db, cfg, rebuild):
+    known = {
+        p: (s, m, o) for p, s, m, o in db.execute("SELECT path, size, mtime, offset FROM files")
+    }
+    jobs, listed = [], {}
     for source, path in list_files(cfg):
         key = str(path)
-        seen.add(key)
+        listed[key] = source
         try:
             st = path.stat()
-        except FileNotFoundError:
+        except OSError:
             continue
         old = known.get(key)
         if old and old[0] == st.st_size and old[1] == st.st_mtime_ns:
             continue
         offset = old[2] if old and st.st_size >= old[0] else 0
-        if offset == 0 and old:
-            forget(db, session_id(key))
+        # a history cut down keeps its chats; store_history skips what it already has
+        if offset == 0 and old and not is_history(key):
+            forget_path(db, key)
         jobs.append((source, key, offset, st.st_size, st.st_mtime_ns))
-    for key in set(known) - seen:
-        forget(db, session_id(key))
-        db.execute("DELETE FROM files WHERE path = ?", (key,))
+    # files gone from disk stay: a chat its tool deleted lives only here now, and one of
+    # another profile or a folder left out of the config comes back when read again. A chat
+    # whose holding copy is gone is read again from a copy that is left
+    queued = {job[1] for job in jobs}
+    others = db.execute(
+        "SELECT c.path, s.path FROM copies c JOIN sessions s ON s.id = c.session "
+        "WHERE c.path != s.path"
+    ).fetchall()
+    for key, holder in others:
+        if key not in listed or key in queued or is_history(key) or file_size(holder) is not None:
+            continue
+        try:
+            st = Path(key).stat()
+        except OSError:
+            continue
+        jobs.append((listed[key], key, 0, st.st_size, st.st_mtime_ns))
+        queued.add(key)
     if not jobs:
         return 0
-    if not known and len(jobs) > 20:
+    if rebuild and len(jobs) > 20:
+        status.step(f"reading all {len(jobs)} chats again", always=True)
+    elif not known and len(jobs) > 20:
         status.step(
             f"building the index of {len(jobs)} chats, only the first run takes this long",
             always=True,
@@ -461,73 +790,57 @@ def refresh(db, cfg):
     stats = {key: (size, mtime) for _, key, _, size, mtime in jobs}
     work = sorted((j[:3] for j in jobs), key=lambda j: -stats[j[1]][0])
     if len(work) > 4:
-        with ProcessPoolExecutor() as pool:
-            results = list(pool.map(scan, work))
+        # Ctrl-C goes to the whole process group: the workers ignore it and leave it to this
+        # process, which holds it while they start so none is caught half made
+        pool = None
+        try:
+            with sigint_held():
+                pool = ProcessPoolExecutor(
+                    initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN)
+                )
+                pending = pool.map(scan, work)
+            results = list(pending)
+        except BaseException:
+            if pool:
+                pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown()
     else:
         results = [scan(j) for j in work]
-    next_id = db.execute("SELECT coalesce(max(id), 0) + 1 FROM meta").fetchone()[0]
-    first_new = next_id
-    unreadable = []
+    # transcripts first: a prompt history only fills in chats whose transcript is gone
+    results.sort(key=lambda r: is_history(r[1]))
+    first_new = db.execute("SELECT coalesce(max(id), 0) + 1 FROM meta").fetchone()[0]
+    ids = itertools.count(first_new)
+    unreadable, failed = [], []
     for source, key, start, new_offset, meta, msgs in results:
-        sid = session_id(key)
-        size, mtime = stats[key]
-        db.execute(
-            "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (key, size, mtime, new_offset)
-        )
-        row = db.execute("SELECT messages, headless FROM sessions WHERE id = ?", (sid,)).fetchone()
-        if meta["headless"] or (row and row[1]):
-            forget(db, sid)
-            db.execute(
-                "INSERT INTO sessions(id, source, path, headless) VALUES (?, ?, ?, 1)",
-                (sid, source, key),
-            )
+        if msgs is None:
             continue
-        if not msgs and start == 0 and size > 50_000:
-            unreadable.append(key)
-        times = [ts for _, ts, _ in msgs]
-        db.execute(
-            """INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-            ON CONFLICT(id) DO UPDATE SET
-                path = excluded.path,
-                cwd = coalesce(sessions.cwd, excluded.cwd),
-                title = CASE WHEN excluded.custom_title THEN excluded.title
-                    WHEN sessions.custom_title THEN sessions.title
-                    ELSE coalesce(excluded.title, sessions.title) END,
-                custom_title = max(sessions.custom_title, excluded.custom_title),
-                first_user = coalesce(sessions.first_user, excluded.first_user),
-                first_ts = min(coalesce(sessions.first_ts, excluded.first_ts),
-                    coalesce(excluded.first_ts, sessions.first_ts)),
-                last_ts = max(coalesce(sessions.last_ts, excluded.last_ts),
-                    coalesce(excluded.last_ts, sessions.last_ts)),
-                messages = sessions.messages + excluded.messages""",
-            (
-                sid,
-                source,
-                key,
-                meta["cwd"],
-                meta["title"],
-                int(meta["custom_title"]),
-                meta["first_user"],
-                min(times) if times else None,
-                max(times) if times else None,
-                len(msgs),
-            ),
-        )
-        base = row[0] if row else 0
-        ids = range(next_id, next_id + len(msgs))
-        next_id += len(msgs)
-        db.executemany(
-            "INSERT INTO meta VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (i, sid, base + n, ts, role, msg_key(ts, role, text))
-                for n, (i, (text, ts, role)) in enumerate(zip(ids, msgs))
-            ],
-        )
-        db.executemany(
-            "INSERT INTO msgs(rowid, text) VALUES (?, ?)",
-            [(i, text) for i, (text, _, _) in zip(ids, msgs)],
-        )
-        index_chat(db, sid)
+        # one transcript that can't be stored leaves the rest of the update standing
+        db.execute("SAVEPOINT file")
+        try:
+            size, mtime = stats[key]
+            db.execute(
+                "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (key, size, mtime, new_offset)
+            )
+            if is_history(key):
+                store_history(db, source, key, msgs, ids)
+            else:
+                store_transcript(db, source, key, start, size, meta, msgs, ids)
+            if (
+                not msgs
+                and start == 0
+                and size > 50_000
+                and not (meta["parent"] or meta["headless"])
+            ):
+                unreadable.append(key)
+            db.execute("RELEASE file")
+        except (sqlite3.Error, ValueError, TypeError) as e:
+            # a full disk or a lost transaction ends the update; the caller decides what next
+            if not db.in_transaction or is_readonly(e):
+                raise
+            db.execute("ROLLBACK TO file")
+            db.execute("RELEASE file")
+            failed.append((key, e))
     db.execute(
         """INSERT OR IGNORE INTO links
         SELECT DISTINCT min(n.session, o.session), max(n.session, o.session)
@@ -540,7 +853,131 @@ def refresh(db, cfg):
             f"{len(unreadable)} transcripts had no readable messages, their format may have "
             f"changed: {unreadable[0]}"
         )
+    if failed:
+        key, e = failed[0]
+        warn(
+            f"{len(failed)} transcripts could not be indexed, the next run tries again: {key}: {e}"
+        )
     return len(jobs)
+
+
+def store_transcript(db, source, key, start, size, meta, msgs, ids):
+    sid = session_id(key)
+    db.execute("INSERT OR IGNORE INTO copies VALUES (?, ?)", (sid, key))
+    row = db.execute(
+        "SELECT messages, headless, path FROM sessions WHERE id = ?", (sid,)
+    ).fetchone()
+    if row and is_history(row[2]):
+        # the transcript replaces the prompts kept from a history
+        forget(db, sid)
+        row = None
+    elif row and row[2] != key:
+        held, same = file_size(row[2]), same_file(row[2], key)
+        if held is not None and not same and size <= held:
+            # the same chat in two folders, as in a backup or a copied profile: the larger
+            # copy holds it. This one is read whole whenever it changes, to see whether it
+            # has grown past the other
+            db.execute("UPDATE files SET offset = 0 WHERE path = ?", (key,))
+            return
+        if start:
+            # only the new part of this copy is at hand: read it whole next time
+            db.execute("DELETE FROM files WHERE path = ?", (key,))
+            return
+        # this copy takes over from one that is gone, smaller, or this same file under
+        # another name; a file that moved, as when Codex archives a chat, is gone
+        if held is None or same:
+            db.execute("DELETE FROM files WHERE path = ?", (row[2],))
+        else:
+            db.execute("UPDATE files SET offset = 0 WHERE path = ?", (row[2],))
+        forget(db, sid)
+        row = None
+    if meta["headless"] or (row and row[1]):
+        forget(db, sid)
+        db.execute(
+            "INSERT INTO sessions(id, source, path, headless) VALUES (?, ?, ?, 1)",
+            (sid, source, key),
+        )
+        return
+    store(db, sid, source, key, meta, msgs, row[0] if row else 0, ids)
+
+
+def file_size(path):
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return None
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def store(db, sid, source, key, meta, msgs, base, ids):
+    times = [ts for _, ts, _ in msgs]
+    db.execute(
+        """INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            path = excluded.path,
+            cwd = coalesce(sessions.cwd, excluded.cwd),
+            title = CASE WHEN excluded.custom_title THEN excluded.title
+                WHEN sessions.custom_title THEN sessions.title
+                ELSE coalesce(excluded.title, sessions.title) END,
+            custom_title = max(sessions.custom_title, excluded.custom_title),
+            first_user = coalesce(sessions.first_user, excluded.first_user),
+            first_ts = min(coalesce(sessions.first_ts, excluded.first_ts),
+                coalesce(excluded.first_ts, sessions.first_ts)),
+            last_ts = max(coalesce(sessions.last_ts, excluded.last_ts),
+                coalesce(excluded.last_ts, sessions.last_ts)),
+            messages = sessions.messages + excluded.messages,
+            parent = coalesce(sessions.parent, excluded.parent)""",
+        (
+            sid,
+            source,
+            key,
+            meta["cwd"],
+            meta["title"],
+            int(meta["custom_title"]),
+            meta["first_user"],
+            min(times) if times else None,
+            max(times) if times else None,
+            len(msgs),
+            meta["parent"],
+        ),
+    )
+    rows = [(next(ids), base + n, text, ts, role) for n, (text, ts, role) in enumerate(msgs)]
+    db.executemany(
+        "INSERT INTO meta VALUES (?, ?, ?, ?, ?, ?)",
+        [(i, sid, seq, ts, role, msg_key(ts, role, text)) for i, seq, text, ts, role in rows],
+    )
+    db.executemany("INSERT INTO msgs(rowid, text) VALUES (?, ?)", [(r[0], r[2]) for r in rows])
+    if not meta["parent"]:
+        index_chat(db, sid)
+
+
+def store_history(db, source, key, prompts, ids):
+    """Prompts of chats dove has no transcript of: deleted before dove saw them."""
+    by_chat = {}
+    for sid, text, ts, cwd in prompts:
+        by_chat.setdefault(sid, []).append((text, ts, cwd))
+    for sid, lines in by_chat.items():
+        db.execute("INSERT OR IGNORE INTO copies VALUES (?, ?)", (sid, key))
+        row = db.execute("SELECT messages, path FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if row and row[1] != key:
+            continue
+        meta = {"cwd": None, "title": None, "custom_title": False, "first_user": None}
+        meta["parent"], msgs = None, []
+        for text, ts, cwd in lines:
+            add_msg(meta, msgs, ts, "user", text, cwd)
+        if row:
+            # a history cut down from the front is read again: keep what is already here
+            have = {k for (k,) in db.execute("SELECT key FROM meta WHERE session = ?", (sid,))}
+            msgs = [m for m in msgs if msg_key(m[1], m[2], m[0]) not in have]
+            if not msgs:
+                continue
+        store(db, sid, source, key, meta, msgs, row[0] if row else 0, ids)
 
 
 def index_chat(db, sid):
@@ -560,6 +997,28 @@ def forget(db, sid):
     db.execute("DELETE FROM chats WHERE rowid IN (SELECT rowid FROM sessions WHERE id = ?)", (sid,))
     db.execute("DELETE FROM sessions WHERE id = ?", (sid,))
     db.execute("DELETE FROM links WHERE a = ? OR b = ?", (sid, sid))
+
+
+def forget_paths(db, paths):
+    """Drop the chats of many files at once, and the files, as a rebuild does."""
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS dropped(path TEXT PRIMARY KEY)")
+    db.execute("DELETE FROM dropped")
+    db.executemany("INSERT OR IGNORE INTO dropped VALUES (?)", [(p,) for p in paths])
+    chats = "SELECT id FROM sessions WHERE path IN dropped"
+    db.execute(f"DELETE FROM msgs WHERE rowid IN (SELECT id FROM meta WHERE session IN ({chats}))")
+    db.execute(
+        "DELETE FROM chats WHERE rowid IN (SELECT rowid FROM sessions WHERE path IN dropped)"
+    )
+    db.execute(f"DELETE FROM links WHERE a IN ({chats}) OR b IN ({chats})")
+    db.execute(f"DELETE FROM meta WHERE session IN ({chats})")
+    db.execute("DELETE FROM sessions WHERE path IN dropped")
+    db.execute("DELETE FROM files WHERE path IN dropped")
+    db.execute("DELETE FROM copies WHERE path IN dropped")
+
+
+def forget_path(db, path):
+    for (sid,) in db.execute("SELECT id FROM sessions WHERE path = ?", (path,)).fetchall():
+        forget(db, sid)
 
 
 # ---- search ----
@@ -611,31 +1070,117 @@ def fix_typos(db, terms, log):
     return out
 
 
-def chat_groups(db):
-    """Map each chat to the newest chat it was continued or forked into."""
-    parent = {}
+class Lineage:
+    """Which chat continues which. A chat continued or resumed into a new one has all of its
+    messages copied there; a fork copies only those from before the fork, and unrelated chats
+    can share a stray message, so only a chat that holds every message of another continues
+    it. A subagent goes with the chat it ran in."""
 
-    def find(s):
-        while parent.get(s, s) != s:
-            s = parent[s]
-        return s
+    def __init__(self, db):
+        shared = db.execute(
+            """SELECT l.a, l.b, count(DISTINCT n.key) FROM links l
+            JOIN sessions sa ON sa.id = l.a AND sa.parent IS NULL
+            JOIN sessions sb ON sb.id = l.b AND sb.parent IS NULL
+            JOIN meta n ON n.session = l.a JOIN meta o ON o.session = l.b AND o.key = n.key
+            GROUP BY l.a, l.b"""
+        ).fetchall()
+        chats = list({c for a, b, _ in shared for c in (a, b)})
+        marks = ",".join("?" * len(chats))
+        size = dict(
+            db.execute(
+                f"SELECT session, count(DISTINCT key) FROM meta WHERE session IN ({marks}) "
+                "GROUP BY session",
+                chats,
+            )
+        )
+        # held[x]: the chats that hold every message of x
+        self.held = {}
+        for a, b, n in shared:
+            if n == size.get(a):
+                self.held.setdefault(a, set()).add(b)
+            if n == size.get(b):
+                self.held.setdefault(b, set()).add(a)
+        self.parent = dict(db.execute("SELECT id, parent FROM sessions WHERE parent IS NOT NULL"))
+        self.last = dict(db.execute("SELECT id, coalesce(last_ts, '') FROM sessions"))
 
-    for a, b in db.execute("SELECT a, b FROM links"):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
-    members = {}
-    for s in list(parent):
-        members.setdefault(find(s), []).append(s)
-    newest = {}
-    for root, group in members.items():
-        group.append(root)
-        marks = ",".join("?" * len(group))
-        last = dict(db.execute(f"SELECT id, last_ts FROM sessions WHERE id IN ({marks})", group))
-        top = max(group, key=lambda s: last.get(s) or "")
-        for s in group:
-            newest[s] = top
-    return newest
+    def main(self, sid):
+        return self.parent.get(sid, sid)
+
+    def head(self, sid):
+        """The newest chat that continues this one, or the chat itself."""
+        sid = self.main(sid)
+        return max([sid, *self.held.get(sid, ())], key=lambda c: (self.last.get(c, ""), c))
+
+    def within(self, sids):
+        """These chats, the ones they continue, and their subagents: a search from inside a
+        chat leaves them out, as their messages are already in it. Forks of the same chat
+        stay in."""
+        mains = {self.main(s) for s in sids}
+        mains |= {c for c, holders in self.held.items() if holders & mains}
+        return mains | {sub for sub, chat in self.parent.items() if chat in mains}
+
+
+def holders(db, mid, scope, skip):
+    """The chats that hold a message, newest first, among those this config reads. A
+    continued chat copies every message forward and a fork only those from before the fork,
+    so the first is the chat to resume for that message."""
+    if mid is None:
+        return []
+    rows = db.execute(
+        """SELECT DISTINCT s.id, s.last_ts FROM meta m JOIN meta o ON o.key = m.key
+        JOIN sessions s ON s.id = o.session
+        WHERE m.id = ? AND s.parent IS NULL AND s.headless = 0""",
+        (mid,),
+    ).fetchall()
+    rows.sort(key=lambda r: (r[1] or "", r[0]), reverse=True)
+    return [s for s, _ in rows if s not in skip and in_scope(db, s, scope)]
+
+
+def in_scope(db, sid, scope):
+    folders, histories = scope
+    for (path,) in db.execute("SELECT path FROM copies WHERE session = ?", (sid,)):
+        if path in histories or any(path.startswith(f) for f in folders):
+            return True
+    return False
+
+
+def main_chat(db, sid):
+    """The chat itself, or for a subagent the chat it ran in."""
+    row = db.execute(
+        "SELECT p.id FROM sessions s JOIN sessions p ON p.id = s.parent WHERE s.id = ?", (sid,)
+    ).fetchone()
+    return row[0] if row else sid
+
+
+def filters(flt, ts_column):
+    where, params = ["sessions.headless = 0"], []
+    folders, histories = flt["scope"]
+    tests = ["substr(copies.path, 1, ?) = ?"] * len(folders)
+    tests.append(f"copies.path IN ({','.join('?' * len(histories))})")
+    # a chat counts when any copy of it is in a folder this config reads: one copied into a
+    # second profile is held by one copy but found through either
+    where.append(
+        "EXISTS (SELECT 1 FROM copies WHERE copies.session = sessions.id AND "
+        f"({' OR '.join(tests)}))"
+    )
+    for folder in folders:
+        params += [len(folder), folder]
+    params += histories
+    if flt.get("source"):
+        where.append("sessions.source = ?")
+        params.append(flt["source"])
+    if flt.get("folder"):
+        where.append("sessions.cwd LIKE ?")
+        params.append(f"%{flt['folder']}%")
+    if flt.get("here"):
+        here = flt["here"].rstrip(os.sep) or os.sep
+        under = here if here.endswith(os.sep) else here + os.sep
+        where.append("(sessions.cwd = ? OR substr(sessions.cwd, 1, ?) = ?)")
+        params += [here, len(under), under]
+    if flt.get("since"):
+        where.append(f"{ts_column} >= ?")
+        params.append(flt["since"])
+    return where, params
 
 
 def title_query(db, terms):
@@ -655,18 +1200,10 @@ def search(db, terms, flt, exclude, n_chats, per_chat):
     if not terms:
         return []
     query = " OR ".join(terms)
-    groups = chat_groups(db)
-    exclude = {groups.get(s, s) for s in exclude}
-    where, params = ["msgs MATCH ?", "sessions.headless = 0"], [query]
-    if flt.get("source"):
-        where.append("sessions.source = ?")
-        params.append(flt["source"])
-    if flt.get("folder"):
-        where.append("sessions.cwd LIKE ?")
-        params.append(f"%{flt['folder']}%")
-    if flt.get("since"):
-        where.append("meta.ts >= ?")
-        params.append(flt["since"])
+    line = Lineage(db)
+    skip = line.within(exclude)
+    where, params = filters(flt, "meta.ts")
+    where, params = ["msgs MATCH ?", *where], [query, *params]
     if flt.get("role"):
         where.append("meta.role = ?")
         params.append(flt["role"])
@@ -679,7 +1216,7 @@ def search(db, terms, flt, exclude, n_chats, per_chat):
     tq = title_query(db, terms)
     titled = (
         {
-            s
+            line.head(s)
             for (s,) in db.execute(
                 "SELECT sessions.id FROM chats JOIN sessions ON sessions.rowid = chats.rowid "
                 "WHERE chats MATCH ?",
@@ -689,18 +1226,19 @@ def search(db, terms, flt, exclude, n_chats, per_chat):
         if tq
         else set()
     )
-    # a continued or forked chat shows once, through the copy that matched best
+    # a continued chat shows once, through the copy that matched best; a subagent shows as
+    # the chat it ran in
     order, owner, hits = [], {}, {}
     for mid, sid in rows:
-        group = groups.get(sid, sid)
-        if group in exclude:
+        if sid in skip:
             continue
+        group = line.head(sid)
         if group not in owner:
             order.append(group)
             owner[group], hits[group] = sid, []
         if sid == owner[group] and len(hits[group]) < per_chat:
             hits[group].append(mid)
-    order.sort(key=lambda g: owner[g] not in titled)
+    order.sort(key=lambda g: g not in titled)
     order = order[:n_chats]
     wanted = [mid for group in order for mid in hits[group]]
     if not wanted:
@@ -718,16 +1256,88 @@ def search(db, terms, flt, exclude, n_chats, per_chat):
     }
     chats = []
     for group in order:
-        info = session_info(db, owner[group])
-        info["resume_session"] = group
+        shown = main_chat(db, owner[group])
+        info = session_info(db, shown)
+        mid = hits[group][0] if owner[group] == shown else last_message(db, shown)
+        later = holders(db, mid, flt["scope"], skip)
+        info["resume_session"], info["deleted"] = target(db, shown, later, flt["scope"])
         info["hits"], seen = [], set()
         for mid in hits[group]:
             seq, ts, role, excerpt = detail[mid]
             if excerpt not in seen:
                 seen.add(excerpt)
-                info["hits"].append({"index": seq, "time": ts, "role": role, "excerpt": excerpt})
+                info["hits"].append(
+                    {
+                        "chat": owner[group],
+                        "index": seq,
+                        "time": ts,
+                        "role": role,
+                        "excerpt": excerpt,
+                    }
+                )
         chats.append(info)
     return chats
+
+
+def recent(db, flt, exclude, n):
+    """The chats worked in last, newest first."""
+    line = Lineage(db)
+    skip = line.within(exclude)
+    where, params = filters(flt, "sessions.last_ts")
+    where.append("sessions.parent IS NULL")
+    ids = db.execute(
+        f"SELECT id FROM sessions WHERE {' AND '.join(where)} ORDER BY last_ts DESC", params
+    ).fetchall()
+    chats, shown = [], set()
+    for (sid,) in ids:
+        group = line.head(sid)
+        if sid in skip or group in shown:
+            continue
+        # what was typed last, else said last
+        last = db.execute(
+            """SELECT seq, ts, role, text, meta.id FROM meta JOIN msgs ON msgs.rowid = meta.id
+            WHERE meta.session = ? ORDER BY role = 'user' DESC, seq DESC LIMIT 1""",
+            (sid,),
+        ).fetchone()
+        if not last:
+            continue
+        shown.add(group)
+        info = session_info(db, sid)
+        later = holders(db, last[4], flt["scope"], skip)
+        info["resume_session"], info["deleted"] = target(db, sid, later, flt["scope"])
+        excerpt = fit(" ".join(last[3].split()), 300)
+        info["hits"] = [
+            {"chat": sid, "index": last[0], "time": last[1], "role": last[2], "excerpt": excerpt}
+        ]
+        chats.append(info)
+        if len(chats) == n:
+            break
+    return chats
+
+
+def last_message(db, sid):
+    row = db.execute("SELECT id FROM meta WHERE session = ? ORDER BY seq DESC LIMIT 1", (sid,))
+    found = row.fetchone()
+    return found[0] if found else None
+
+
+def resumable(db, sid, scope):
+    """Whether a transcript of the chat is on disk in a folder this config reads, where its
+    tool can open it: a copy in another profile is out of its reach."""
+    folders, _ = scope
+    for (path,) in db.execute("SELECT path FROM copies WHERE session = ?", (sid,)):
+        if any(path.startswith(f) for f in folders) and Path(path).exists():
+            return True
+    return False
+
+
+def target(db, sid, later, scope):
+    """The chat to resume and whether there is none: the newest chat holding the message that
+    can be opened, else the chat itself."""
+    for s in (*later, sid):
+        if resumable(db, s, scope):
+            return s, False
+    return sid, True
 
 
 def session_info(db, sid):
@@ -736,8 +1346,11 @@ def session_info(db, sid):
         FROM sessions WHERE id = ?""",
         (sid,),
     ).fetchone()
-    keys = ("source", "cwd", "title", "first", "last", "messages", "transcript")
-    return {"session": sid, **dict(zip(keys, row))}
+    keys = ("source", "cwd", "title", "first", "last", "message_count", "transcript")
+    info = {"session": sid, **dict(zip(keys, row, strict=True))}
+    if is_history(info["transcript"]) or not Path(info["transcript"]).exists():
+        info["transcript"] = None
+    return info
 
 
 def parse_ts(ts):
@@ -746,7 +1359,10 @@ def parse_ts(ts):
 
 
 def local_time(ts):
-    return parse_ts(ts).astimezone().strftime("%Y-%m-%d %H:%M")
+    try:
+        return parse_ts(ts).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError):
+        return ts[:16]
 
 
 # ---- llm ----
@@ -756,8 +1372,13 @@ class LLMError(Exception):
     pass
 
 
+# endpoints that turned down structured output in this run, asked in the prompt instead
+PLAIN_ENDPOINTS = set()
+
+
 def post(url, body, key, timeout):
-    u = urlsplit(url.rstrip("/") + "/chat/completions")
+    u = urlsplit(url)
+    u = u._replace(path=u.path.rstrip("/") + "/chat/completions")
     cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     conn = cls(u.hostname, u.port, timeout=CONNECT_TIMEOUT)
     headers = {"Content-Type": "application/json"}
@@ -769,16 +1390,21 @@ def post(url, body, key, timeout):
         conn.request("POST", u.path + (f"?{u.query}" if u.query else ""), json.dumps(body), headers)
         resp = conn.getresponse()
         data = resp.read()
-    except (OSError, http.client.HTTPException) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         raise LLMError(f"{u.hostname}: {e}") from e
     finally:
         conn.close()
     if resp.status != 200:
         raise LLMError(f"HTTP {resp.status}: {data.decode(errors='replace')[:300]}")
-    return json.loads(data)
+    try:
+        return json.loads(data)
+    except ValueError as e:
+        raise LLMError(f"reply is not JSON: {data.decode(errors='replace')[:300]}") from e
 
 
 def loose_json(text):
+    # reasoning models can put their thinking, braces and all, before the answer
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -805,21 +1431,38 @@ def ask(cfg, system, user, schema):
         },
         **llm["extra_body"],
     }
-    try:
-        out = post(llm["url"], body, key, llm["timeout"])
-    except LLMError as e:
-        if "response_format" not in str(e) and "json_schema" not in str(e):
-            raise
+    out = None
+    if llm["url"] not in PLAIN_ENDPOINTS:
+        try:
+            out = post(llm["url"], body, key, llm["timeout"])
+        except LLMError as e:
+            if "response_format" not in str(e) and "json_schema" not in str(e):
+                raise
+            PLAIN_ENDPOINTS.add(llm["url"])
+    if out is None:
         # endpoints without structured output get the schema in the prompt
         body.pop("response_format")
         hint = f"\n\nReply with only a JSON object matching this schema: {json.dumps(schema)}"
         body["messages"] = [{"role": "system", "content": system + hint}, messages[1]]
         out = post(llm["url"], body, key, llm["timeout"])
-    choice = out["choices"][0]
     try:
-        return loose_json(choice["message"].get("content") or "")
-    except json.JSONDecodeError as e:
+        choice = out["choices"][0]
+        content = choice["message"].get("content") or ""
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        raise LLMError(f"reply has no message: {json.dumps(out)[:300]}") from e
+    if isinstance(content, list):
+        content = "".join(
+            p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
+    if not isinstance(content, str):
+        raise LLMError(f"bad reply: {json.dumps(out)[:300]}")
+    try:
+        reply = loose_json(content)
+    except ValueError as e:
         raise LLMError(f"bad reply ({choice.get('finish_reason')}): {e}") from e
+    if not isinstance(reply, dict):
+        raise LLMError(f"bad reply: {content[:300]}")
+    return reply
 
 
 def expand(cfg, query):
@@ -831,7 +1474,9 @@ def expand(cfg, query):
         "required": ["terms"],
     }
     terms = ask(cfg, EXPAND_PROMPT, query, schema).get("terms") or []
-    return [t.lower().split() for t in terms if isinstance(t, str)]
+    if not isinstance(terms, list):
+        raise LLMError(f"bad reply: terms is {terms!r}")
+    return [string(t).lower().split() for t in terms if isinstance(t, str)]
 
 
 def pick(cfg, query, chats, n, budget):
@@ -853,6 +1498,8 @@ def pick(cfg, query, chats, n, budget):
     }
     user = f"Looking for: {query}\n\nCandidates:\n" + "\n".join(lines)
     picks = ask(cfg, PICK_PROMPT.format(n=n), user, schema).get("picks") or []
+    if not isinstance(picks, list):
+        raise LLMError(f"bad reply: picks is {picks!r}")
     out = []
     for i in picks:
         if isinstance(i, int) and 1 <= i <= len(cands) and cands[i - 1][0] not in out:
@@ -866,10 +1513,13 @@ def pick(cfg, query, chats, n, budget):
 
 def resume_cmd(c):
     sid = c["resume_session"]
+    if c["deleted"]:
+        # its tool can't reopen it, but dove kept its messages
+        return f"dove --show {c['session']}"
     source = c["source"]
     tool = "claude -r" if source == "claude" else "codex resume"
     cwd = c["cwd"]
-    cd = f"cd {shell_path(cwd)} && " if cwd and Path(cwd).is_dir() else ""
+    cd = f"cd {shell_path(cwd)} && " if cwd and is_dir(Path(cwd)) else ""
     return f"{cd}{tool} {sid}"
 
 
@@ -894,16 +1544,44 @@ def short_path(path):
 def show(results):
     for i, r in enumerate(results, 1):
         hit = r["hits"][0]
-        print(f"{i}  {local_time(hit['time'])}  {r['source']}  {short_path(r['cwd'])}")
-        print(f"   {r['title']}")
-        print(f"   {hit['excerpt'][:240]}")
-        print(f"   {r['resume']}")
+        head = f"{i}  {local_time(hit['time'])}  {r['source']}  {short_path(r['cwd'])}{mark(r)}"
+        title = " ".join(r["title"].split())
+        for line in (head, f"   {title}", f"   {hit['excerpt'][:240]}", f"   {r['resume']}"):
+            print(printable(line))
         if i < len(results):
             print()
 
 
+def mark(r):
+    return "  deleted" if r["deleted"] else ""
+
+
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def printable(text):
+    """Chat text for the terminal: escape sequences in it would act on the terminal."""
+    return CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def cells(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
 def fit(text, width):
-    return text if len(text) <= width else text[: max(width - 3, 0)] + "..."
+    """Cut text to a number of terminal columns: wide characters such as CJK take two."""
+    text = printable(" ".join(text.split()))
+    if sum(cells(c) for c in text) <= width:
+        return text
+    out, used = [], 0
+    for c in text:
+        if used + cells(c) > width - 3:
+            break
+        out.append(c)
+        used += cells(c)
+    return "".join(out) + "..."
 
 
 def read_key(fd, select):
@@ -930,16 +1608,22 @@ def choose(results, cur):
     import tty
 
     fd = sys.stdin.fileno()
-    drawn = 0
+    drawn = top = 0
 
     def draw():
-        nonlocal drawn
-        width = shutil.get_terminal_size().columns - 1
+        nonlocal drawn, top
+        size = shutil.get_terminal_size()
+        width = size.columns - 1
+        # four rows a chat and the key help; more than the screen holds would scroll away
+        fits = max(1, (size.lines - 2) // 4)
+        top = max(min(top, cur), cur - fits + 1)
         rows = []
-        for i, r in enumerate(results):
+        for i in range(top, min(top + fits, len(results))):
+            r = results[i]
             hit = r["hits"][0]
             head = fit(
-                f"{i + 1}  {local_time(hit['time'])}  {r['source']}  {short_path(r['cwd'])}",
+                f"{i + 1}  {local_time(hit['time'])}  {r['source']}  {short_path(r['cwd'])}"
+                + mark(r),
                 width - 2,
             )
             title, excerpt = fit(r["title"], width - 5), fit(hit["excerpt"], width - 5)
@@ -948,9 +1632,12 @@ def choose(results, cur):
             else:
                 rows += [f"  {head}", f"     {title}"]
             rows += [f"     \033[2m{excerpt}\033[0m", ""]
-        rows.append("\033[2m↑↓ move  enter resume  q quit\033[0m")
+        keys = "↑↓ move  enter resume  q quit"
+        if fits < len(results):
+            keys += f"  {cur + 1}/{len(results)}"
+        rows.append(f"\033[2m{fit(keys, width)}\033[0m")
         up = f"\033[{drawn}A" if drawn else ""
-        sys.stdout.write(up + "".join(f"\r\033[K{row}\n" for row in rows))
+        sys.stdout.write(up + "".join(f"\r\033[K{row}\n" for row in rows) + "\033[J")
         sys.stdout.flush()
         drawn = len(rows)
 
@@ -982,7 +1669,7 @@ def resume(r):
     sid = r["continued_in"] or r["session"]
     argv = ["claude", "-r", sid] if r["source"] == "claude" else ["codex", "resume", sid]
     print(r["resume"], flush=True)
-    if r["cwd"] and Path(r["cwd"]).is_dir():
+    if r["cwd"] and is_dir(Path(r["cwd"])):
         os.chdir(r["cwd"])
     try:
         os.execvp(argv[0], argv)
@@ -990,7 +1677,7 @@ def resume(r):
         die(f"{argv[0]} is not on the PATH")
 
 
-def show_chat(db, prefix, at, context, as_json):
+def show_chat(db, prefix, at, context, as_json, terms, scope):
     ids = [
         s
         for (s,) in db.execute(
@@ -1003,29 +1690,67 @@ def show_chat(db, prefix, at, context, as_json):
     if len(ids) > 1:
         die(f"{prefix} matches several chats: {', '.join(ids)}")
     sid = ids[0]
-    lo, hi = (at - context, at + context) if at is not None else (0, 1 << 62)
-    msgs = [
-        {"index": seq, "time": ts, "role": role, "text": text}
-        for seq, ts, role, text in db.execute(
-            """SELECT meta.seq, meta.ts, meta.role, msgs.text FROM meta
-            JOIN msgs ON msgs.rowid = meta.id
-            WHERE meta.session = ? AND meta.seq BETWEEN ? AND ? ORDER BY meta.seq""",
-            (sid, lo, hi),
-        )
-    ]
+    rows = db.execute(
+        """SELECT meta.seq, meta.ts, meta.role, msgs.text FROM meta
+        JOIN msgs ON msgs.rowid = meta.id WHERE meta.session = ? ORDER BY meta.seq""",
+        (sid,),
+    ).fetchall()
+    if terms:
+        found = {
+            seq
+            for (seq,) in db.execute(
+                """SELECT meta.seq FROM msgs JOIN meta ON meta.id = msgs.rowid
+                WHERE msgs MATCH ? AND meta.session = ?""",
+                (" OR ".join(terms), sid),
+            )
+        }
+        if not found:
+            print(f"nothing found in {sid}", file=sys.stderr)
+            sys.exit(1)
+        near = {seq + d for seq in found for d in range(-context, context + 1)}
+        rows = [r for r in rows if r[0] in near]
+    elif at is not None:
+        if not any(r[0] == at for r in rows):
+            die(f"{sid} has messages 0 to {rows[-1][0]}" if rows else f"{sid} has no messages")
+        rows = [r for r in rows if at - context <= r[0] <= at + context]
+    msgs = [{"index": seq, "time": ts, "role": role, "text": text} for seq, ts, role, text in rows]
     info = session_info(db, sid)
-    info["resume_session"] = chat_groups(db).get(sid, sid)
+    parent = main_chat(db, sid)
+    later = holders(db, last_message(db, parent), scope, set())
+    info["resume_session"], info["deleted"] = target(db, parent, later, scope)
     info["resume"] = resume_cmd(info)
     del info["resume_session"]
+    if parent != sid:
+        info["subagent_of"] = parent
+    subagents = [
+        {"chat": s, "title": t or "", "message_count": n}
+        for s, t, n in db.execute(
+            "SELECT id, title, messages FROM sessions WHERE parent = ? AND headless = 0 "
+            "ORDER BY first_ts",
+            (sid,),
+        )
+    ]
     if as_json:
-        json.dump({"chat": info, "messages": msgs}, sys.stdout, indent=2, ensure_ascii=False)
+        out = {"chat": info, "messages": msgs, "subagents": subagents}
+        json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
         print()
         return
-    print(f"{info['source']}  {short_path(info['cwd'])}  {info['title']}")
-    print(f"{info['messages']} messages, {info['resume']}")
+    lines = [
+        f"{info['source']}  {short_path(info['cwd'])}  {info['title']}{mark(info)}",
+        f"{info['message_count']} messages, {info['resume']}",
+    ]
+    if parent != sid:
+        lines.append(f"a subagent of {parent}")
+    for s in subagents:
+        lines.append(f"subagent {s['chat']}  {s['message_count']} messages  {s['title']}")
+    prev = None
     for m in msgs:
-        print(f"\n[{m['index']}] {local_time(m['time'])} {m['role']}")
-        print(m["text"])
+        if prev is not None and m["index"] != prev + 1:
+            lines.append("\n...")
+        lines += [f"\n[{m['index']}] {local_time(m['time'])} {m['role']}", m["text"]]
+        prev = m["index"]
+    for line in lines:
+        print(printable(line))
 
 
 # ---- main ----
@@ -1047,7 +1772,10 @@ def main():
     utf8_pipes()
     ap = argparse.ArgumentParser(
         prog="dove",
-        description="Find a past Claude Code or Codex chat from a vague description.",
+        description="Find a past Claude Code or Codex chat from a vague description. "
+        "With no words, list the chats worked in last.",
+        epilog=JSON_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("query", nargs="*", help="what you remember, any words")
     ap.add_argument("-n", "--results", type=int, help="number of chats to return")
@@ -1057,37 +1785,70 @@ def main():
         action="store_true",
         help="word search without the LLM: each argument is a search term, quote a phrase",
     )
-    ap.add_argument("--json", action="store_true", help="print results as JSON")
+    ap.add_argument("--json", action="store_true", help="print results as JSON, see below")
     ap.add_argument(
         "--in", dest="folder", metavar="FOLDER", help="only chats whose folder has this"
     )
+    ap.add_argument("--here", action="store_true", help="only chats in this folder or below")
     ap.add_argument("--since", metavar="DATE", help="only messages from DATE on, as YYYY-MM-DD")
     ap.add_argument("--source", choices=("claude", "codex"), help="only chats of one tool")
-    ap.add_argument("--role", choices=("user", "assistant"), help="only messages of one side")
-    ap.add_argument("--show", metavar="CHAT", help="print the messages of a chat (id or prefix)")
+    ap.add_argument(
+        "--role", choices=("user", "assistant", "subagent"), help="only messages of one side"
+    )
+    ap.add_argument(
+        "--show",
+        metavar="CHAT",
+        help="print a chat (id or prefix); with words, only the messages that have them",
+    )
     ap.add_argument("--at", type=int, metavar="N", help="with --show, center on message N")
     ap.add_argument(
-        "-C", "--context", type=int, default=3, metavar="N", help="with --at, messages around it"
+        "-C",
+        "--context",
+        type=int,
+        metavar="N",
+        help="with --at or words, messages around each (default 3 with --at, 1 with words)",
     )
     ap.add_argument("-v", "--verbose", action="store_true", help="print terms and timings")
-    ap.add_argument("--rebuild", action="store_true", help="rebuild the index from scratch")
+    ap.add_argument(
+        "--rebuild", action="store_true", help="read every chat again; deleted chats stay"
+    )
     ap.add_argument("--config", type=Path, help=f"default {CONFIG_PATH}")
+    ap.add_argument("--version", action="version", version=f"dove {version()}")
     args = ap.parse_args()
+    # bytes that aren't UTF-8 in the arguments can't go to sqlite as they are
+    for key, value in vars(args).items():
+        if isinstance(value, str):
+            setattr(args, key, string(value))
+        elif isinstance(value, list):
+            setattr(args, key, [string(v) for v in value])
     global status
     status = Status(fancy_terminal(sys.stderr) and not args.verbose)
     cfg = load_config(args.config or CONFIG_PATH, args.config is not None)
     query = " ".join(args.query).strip()
-    if not query and not args.rebuild and not args.show:
-        ap.error("say what you remember")
-    n = args.results or cfg["search"]["results"]
+    n = args.results if args.results is not None else cfg["search"]["results"]
     if n < 1:
         ap.error("-n must be at least 1")
+    if args.at is not None and args.show is None:
+        ap.error("--at needs --show")
+    if args.context is not None and args.show is None:
+        ap.error("-C needs --show")
+    if args.show == "":
+        ap.error("--show needs a chat id")
+    if args.at is not None and query:
+        ap.error("--show takes --at or words, not both")
+    if args.role and not query:
+        ap.error("--role needs words to search for")
+    if args.context is not None and args.context < 0:
+        ap.error("-C can't be negative")
+    since = None
     if args.since:
         try:
-            datetime.fromisoformat(args.since)
-        except ValueError:
+            # messages carry UTC times as text; a date without a zone is local
+            when = datetime.fromisoformat(args.since).astimezone(UTC)
+        except (ValueError, OverflowError, OSError):
             ap.error("--since needs a date like 2026-09-30")
-    if not any(root.is_dir() for roots in cfg["sources"].values() for root in roots):
+        since = when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    if not any(is_dir(root) for roots in cfg["sources"].values() for root in roots):
         paths = ", ".join(str(r) for roots in cfg["sources"].values() for r in roots)
         die(f"no Claude Code or Codex chats found in {paths}")
 
@@ -1097,28 +1858,87 @@ def main():
 
     t0 = time.monotonic()
     try:
-        db, changed = open_index(cfg, args.rebuild, log)
+        db, changed = open_index(cfg, args.rebuild)
     except sqlite3.OperationalError as e:
         if "fts5" in str(e):
             die("this Python's sqlite3 has no FTS5 support")
         raise
+    status.clear()
     log(f"index: {changed} files updated in {time.monotonic() - t0:.2f}s")
+    words = [a.strip().lower() for a in args.query if a.strip()]
+    words = [t for t in words if t not in STOPWORDS] or words
     if args.show:
-        show_chat(db, args.show, args.at, args.context, args.json)
+        if query and not fts_terms(words):
+            ap.error("--show needs words with letters or digits to find")
+        context = args.context if args.context is not None else (1 if words else 3)
+        show_chat(db, args.show, args.at, context, args.json, fts_terms(words), scope(cfg))
         return
-    if not query:
+    if args.rebuild and not query:
         return
 
     # Claude Code and Codex set these in their shells, so a chat never finds itself
     exclude = {os.environ.get(v) for v in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")} - {None}
-    flt = {"source": args.source, "folder": args.folder, "since": args.since, "role": args.role}
-    per_chat = cfg["search"]["per_chat"]
-    use_llm = not args.keyword and bool(cfg["llm"]["url"])
-    if not args.keyword and not use_llm:
-        warn("no LLM set up, word search only")
-    if args.keyword:
-        phrases = [a.strip().lower() for a in args.query if a.strip()]
-        phrases = [t for t in phrases if t not in STOPWORDS] or phrases
+    flt = {
+        "scope": scope(cfg),
+        "source": args.source,
+        "folder": args.folder,
+        "here": here() if args.here else None,
+        "since": since,
+        "role": args.role,
+    }
+    use_llm = bool(query) and not args.keyword and bool(cfg["llm"]["url"])
+    if not query:
+        chats = recent(db, flt, exclude, n)
+    else:
+        chats = find(db, cfg, query, words, args.keyword, use_llm, flt, exclude, n, log)
+    results = []
+    for rank, c in enumerate(chats[:n], 1):
+        newest = c.pop("resume_session")
+        results.append(
+            {
+                "rank": rank,
+                **c,
+                "continued_in": newest if newest != c["session"] else None,
+                "resume": resume_cmd({**c, "resume_session": newest}),
+            }
+        )
+    log(f"total {time.monotonic() - t0:.2f}s")
+    status.clear()
+    # the picker needs room for one chat and its keys
+    interactive = (
+        fancy_terminal(sys.stdin)
+        and fancy_terminal(sys.stdout)
+        and shutil.get_terminal_size().lines >= 6
+    )
+    if args.json:
+        json.dump(results, sys.stdout, indent=2, ensure_ascii=False)
+        print()
+    elif not results:
+        print("nothing found", file=sys.stderr)
+        sys.exit(1)
+    elif interactive:
+        chosen = choose(results, 0)
+        if chosen and chosen["deleted"]:
+            print(chosen["resume"], flush=True)
+            show_chat(db, chosen["session"], None, 0, False, [], flt["scope"])
+        elif chosen:
+            db.close()
+            resume(chosen)
+    else:
+        show(results)
+
+
+def here():
+    try:
+        return string(os.getcwd())
+    except FileNotFoundError:
+        die("this folder no longer exists")
+
+
+def find(db, cfg, query, words, keyword, use_llm, flt, exclude, n, log):
+    """Chats that match what the user remembers, picked by the LLM when there is one."""
+    if keyword:
+        phrases = words
     else:
         phrases = fix_typos(db, raw_words(query) or WORD.findall(query.lower()), log)
     groups = []
@@ -1136,6 +1956,7 @@ def main():
     t = time.monotonic()
     status.step("searching")
     budget = cfg["search"]["candidates"]
+    per_chat = cfg["search"]["per_chat"]
     chats = search(
         db, fts_terms(phrases, groups), flt, exclude, max(n, budget) if use_llm else n, per_chat
     )
@@ -1148,40 +1969,24 @@ def main():
             log(f"pick ({time.monotonic() - t:.2f}s)")
         except LLMError as e:
             warn(f"LLM unavailable, word search only: {e}")
-    results = []
-    for rank, c in enumerate(chats[:n], 1):
-        newest = c.pop("resume_session")
-        results.append(
-            {
-                "rank": rank,
-                **c,
-                "continued_in": newest if newest != c["session"] else None,
-                "resume": resume_cmd({**c, "resume_session": newest}),
-            }
-        )
-    log(f"total {time.monotonic() - t0:.2f}s")
-    status.clear()
-    interactive = fancy_terminal(sys.stdin) and fancy_terminal(sys.stdout)
-    if args.json:
-        json.dump(results, sys.stdout, indent=2, ensure_ascii=False)
-        print()
-    elif not results:
-        print("nothing found", file=sys.stderr)
-        sys.exit(1)
-    elif interactive:
-        chosen = choose(results, 0)
-        if chosen:
-            resume(chosen)
-    else:
-        show(results)
+    return chats
 
 
 def run():
     try:
-        main()
+        try:
+            main()
+        finally:
+            sys.stdout.flush()
     except KeyboardInterrupt:
         status.clear()
         sys.exit(130)
+    except BrokenPipeError:
+        # the reader left early, as head does; Python would complain at exit
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        for stream in (sys.stdout, sys.stderr):
+            os.dup2(devnull, stream.fileno())
+        sys.exit(1)
 
 
 if __name__ == "__main__":
