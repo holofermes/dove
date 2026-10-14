@@ -19,6 +19,7 @@ import time
 import tomllib
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -253,11 +254,13 @@ def load_config(path, explicit):
         if explicit:
             die(f"no config at {path}")
         return cfg
-    with path.open("rb") as f:
-        try:
+    try:
+        with path.open("rb") as f:
             user = tomllib.load(f)
-        except tomllib.TOMLDecodeError as e:
-            die(f"{path}: {e}")
+    except OSError as e:
+        die(f"can't read {path}: {e.strerror}")
+    except tomllib.TOMLDecodeError as e:
+        die(f"{path}: {e}")
     for section, values in user.items():
         if section == "sources":
             continue
@@ -304,7 +307,9 @@ def clean(text):
 def block_text(content):
     if isinstance(content, list):
         content = "\n".join(
-            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+            p["text"]
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
         )
     return content if isinstance(content, str) else ""
 
@@ -399,9 +404,11 @@ def codex_message(item, ts, meta, msgs):
     if item.get("type") != "message" or role not in ("user", "assistant"):
         return
     text = "\n".join(
-        c.get("text", "")
+        c["text"]
         for c in item.get("content") or []
-        if isinstance(c, dict) and c.get("type") in ("input_text", "output_text")
+        if isinstance(c, dict)
+        and c.get("type") in ("input_text", "output_text")
+        and isinstance(c.get("text"), str)
     )
     if not meta["cwd"]:
         found = CWD_TAG.search(text)
@@ -717,7 +724,10 @@ def update(db, cfg, rebuild):
                 if (path in histories or any(path.startswith(f) for f in folders))
                 and Path(path).exists()
             ]
-            forget_paths(db, paths)
+            # a history may hold fewer prompts than were kept from it: read it again on top
+            for path in filter(is_history, paths):
+                db.execute("DELETE FROM files WHERE path = ?", (path,))
+            forget_paths(db, [p for p in paths if not is_history(p)])
         changed = refresh(db, cfg, rebuild)
         db.execute("COMMIT")
     except BaseException:
@@ -800,6 +810,10 @@ def refresh(db, cfg, rebuild):
                 )
                 pending = pool.map(scan, work)
             results = list(pending)
+        except BrokenProcessPool:
+            # a worker died, likely short of memory: read them here, one at a time
+            pool.shutdown(wait=False, cancel_futures=True)
+            results = [scan(j) for j in work]
         except BaseException:
             if pool:
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -1111,6 +1125,12 @@ class Lineage:
         sid = self.main(sid)
         return max([sid, *self.held.get(sid, ())], key=lambda c: (self.last.get(c, ""), c))
 
+    def later(self, sid):
+        """The chats that continue this one, newest first."""
+        return sorted(
+            self.held.get(self.main(sid), ()), key=lambda c: (self.last.get(c, ""), c), reverse=True
+        )
+
     def within(self, sids):
         """These chats, the ones they continue, and their subagents: a search from inside a
         chat leaves them out, as their messages are already in it. Forks of the same chat
@@ -1118,30 +1138,6 @@ class Lineage:
         mains = {self.main(s) for s in sids}
         mains |= {c for c, holders in self.held.items() if holders & mains}
         return mains | {sub for sub, chat in self.parent.items() if chat in mains}
-
-
-def holders(db, mid, scope, skip):
-    """The chats that hold a message, newest first, among those this config reads. A
-    continued chat copies every message forward and a fork only those from before the fork,
-    so the first is the chat to resume for that message."""
-    if mid is None:
-        return []
-    rows = db.execute(
-        """SELECT DISTINCT s.id, s.last_ts FROM meta m JOIN meta o ON o.key = m.key
-        JOIN sessions s ON s.id = o.session
-        WHERE m.id = ? AND s.parent IS NULL AND s.headless = 0""",
-        (mid,),
-    ).fetchall()
-    rows.sort(key=lambda r: (r[1] or "", r[0]), reverse=True)
-    return [s for s, _ in rows if s not in skip and in_scope(db, s, scope)]
-
-
-def in_scope(db, sid, scope):
-    folders, histories = scope
-    for (path,) in db.execute("SELECT path FROM copies WHERE session = ?", (sid,)):
-        if path in histories or any(path.startswith(f) for f in folders):
-            return True
-    return False
 
 
 def main_chat(db, sid):
@@ -1258,8 +1254,7 @@ def search(db, terms, flt, exclude, n_chats, per_chat):
     for group in order:
         shown = main_chat(db, owner[group])
         info = session_info(db, shown)
-        mid = hits[group][0] if owner[group] == shown else last_message(db, shown)
-        later = holders(db, mid, flt["scope"], skip)
+        later = [c for c in line.later(shown) if c not in skip]
         info["resume_session"], info["deleted"] = target(db, shown, later, flt["scope"])
         info["hits"], seen = [], set()
         for mid in hits[group]:
@@ -1295,7 +1290,7 @@ def recent(db, flt, exclude, n):
             continue
         # what was typed last, else said last
         last = db.execute(
-            """SELECT seq, ts, role, text, meta.id FROM meta JOIN msgs ON msgs.rowid = meta.id
+            """SELECT seq, ts, role, text FROM meta JOIN msgs ON msgs.rowid = meta.id
             WHERE meta.session = ? ORDER BY role = 'user' DESC, seq DESC LIMIT 1""",
             (sid,),
         ).fetchone()
@@ -1303,7 +1298,7 @@ def recent(db, flt, exclude, n):
             continue
         shown.add(group)
         info = session_info(db, sid)
-        later = holders(db, last[4], flt["scope"], skip)
+        later = [c for c in line.later(sid) if c not in skip]
         info["resume_session"], info["deleted"] = target(db, sid, later, flt["scope"])
         excerpt = fit(" ".join(last[3].split()), 300)
         info["hits"] = [
@@ -1315,17 +1310,13 @@ def recent(db, flt, exclude, n):
     return chats
 
 
-def last_message(db, sid):
-    row = db.execute("SELECT id FROM meta WHERE session = ? ORDER BY seq DESC LIMIT 1", (sid,))
-    found = row.fetchone()
-    return found[0] if found else None
-
-
 def resumable(db, sid, scope):
     """Whether a transcript of the chat is on disk in a folder this config reads, where its
     tool can open it: a copy in another profile is out of its reach."""
     folders, _ = scope
     for (path,) in db.execute("SELECT path FROM copies WHERE session = ?", (sid,)):
+        if is_history(path):
+            continue
         if any(path.startswith(f) for f in folders) and Path(path).exists():
             return True
     return False
@@ -1398,7 +1389,7 @@ def post(url, body, key, timeout):
         raise LLMError(f"HTTP {resp.status}: {data.decode(errors='replace')[:300]}")
     try:
         return json.loads(data)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise LLMError(f"reply is not JSON: {data.decode(errors='replace')[:300]}") from e
 
 
@@ -1458,7 +1449,7 @@ def ask(cfg, system, user, schema):
         raise LLMError(f"bad reply: {json.dumps(out)[:300]}")
     try:
         reply = loose_json(content)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise LLMError(f"bad reply ({choice.get('finish_reason')}): {e}") from e
     if not isinstance(reply, dict):
         raise LLMError(f"bad reply: {content[:300]}")
@@ -1716,7 +1707,7 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
     msgs = [{"index": seq, "time": ts, "role": role, "text": text} for seq, ts, role, text in rows]
     info = session_info(db, sid)
     parent = main_chat(db, sid)
-    later = holders(db, last_message(db, parent), scope, set())
+    later = Lineage(db).later(parent)
     info["resume_session"], info["deleted"] = target(db, parent, later, scope)
     info["resume"] = resume_cmd(info)
     del info["resume_session"]
@@ -1736,7 +1727,8 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
         print()
         return
     lines = [
-        f"{info['source']}  {short_path(info['cwd'])}  {info['title']}{mark(info)}",
+        f"{info['source']}  {short_path(info['cwd'])}  {' '.join(info['title'].split())}"
+        + mark(info),
         f"{info['message_count']} messages, {info['resume']}",
     ]
     if parent != sid:
