@@ -1,0 +1,29 @@
+{
+  "name": "dove",
+  "version": "0.1.0",
+  "description": "Find a past Claude Code or Codex chat from a vague description, whatever folder it was started in",
+  "author": {
+    "name": "holofermes",
+    "url": "https://github.com/holofermes"
+  },
+  "homepage": "https://github.com/holofermes/dove",
+  "repository": "https://github.com/holofermes/dove",
+  "license": "MIT",
+  "keywords": [
+    "history",
+    "search",
+    "sessions",
+    "resume",
+    "codex"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "dove",
+    "shortDescription": "Find a past Claude Code or Codex chat and resume it.",
+    "developerName": "holofermes",
+    "category": "Productivity",
+    "defaultPrompt": [
+      "Dove it: where did we fix this before?"
+    ]
+  }
+}

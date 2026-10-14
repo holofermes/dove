@@ -24,14 +24,12 @@ Then say "dove it", or point at the past: "remember when we...", "like last time
 
 ## In Codex
 
-With [uv](https://docs.astral.sh/uv/getting-started/installation/):
+```
+codex plugin marketplace add https://github.com/holofermes/dove
+codex plugin add dove@dove
+```
 
-```
-uv tool install git+https://github.com/holofermes/dove
-git clone https://github.com/holofermes/dove /tmp/dove
-mkdir -p ~/.agents/skills
-cp -r /tmp/dove/skills/dove-it ~/.agents/skills/
-```
+Then say "dove it", as in Claude Code.
 
 ## In a terminal
 

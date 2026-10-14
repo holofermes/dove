@@ -16,6 +16,6 @@ When the user means a recent chat rather than a topic ("the previous chat", "wha
 
 Tell the user which chat it was and give its `resume` command from the results. A chat marked `deleted` can't be resumed: its `resume` is the `dove --show` that prints what dove kept. The chat you are in never shows up in the results.
 
-dove writes its index in `~/.cache/dove`. When it says it can't update the index, it searched the index as of the time it prints, so newer chats are missing.
+dove writes its index in `~/.cache/dove`. When it says it can't update the index, it searched the index as of the time it prints, so newer chats are missing. When it can't write the index at all, as in a sandbox, run it once with permission to write outside the workspace, asking the user if needed.
 
-If `dove` is not on the PATH, it installs with `uv tool install git+https://github.com/holofermes/dove`. If dove fails or its output doesn't match `dove --help`, tell the user what broke and what you saw, and fall back to searching the transcripts in `~/.claude/projects` and `~/.codex/sessions` directly.
+If `dove` is not on the PATH, run `bin/dove` from the plugin folder, two levels above this file. Outside a plugin, it installs with `uv tool install git+https://github.com/holofermes/dove`. If dove fails or its output doesn't match `dove --help`, tell the user what broke and what you saw, and fall back to searching the transcripts in `~/.claude/projects` and `~/.codex/sessions` directly.
