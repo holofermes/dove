@@ -128,10 +128,12 @@ def warn(msg):
 
 
 class Status:
-    """A progress line that rewrites itself on a terminal. Off the terminal it stays quiet."""
+    """A progress line that rewrites itself on a terminal. Off the terminal only the steps
+    marked always are printed, and none when quiet."""
 
-    def __init__(self, live):
+    def __init__(self, live, quiet=False):
         self.live = live
+        self.quiet = quiet
         self.text = None
         self.slow_hint = ""
         self.started = 0.0
@@ -141,7 +143,7 @@ class Status:
 
     def step(self, text, slow_hint="", always=False):
         if not self.live:
-            if always:
+            if always and not self.quiet:
                 warn(text)
             return
         with self.lock:
@@ -1906,7 +1908,10 @@ def main():
         elif isinstance(value, list):
             setattr(args, key, [string(v) for v in value])
     global status
-    status = Status(fancy_terminal(sys.stderr) and not args.verbose)
+    # a program reading --json often reads stderr along with it
+    status = Status(
+        fancy_terminal(sys.stderr) and not args.verbose, quiet=args.json and not args.verbose
+    )
     cfg = load_config(args.config or CONFIG_PATH, args.config is not None)
     query = " ".join(args.query).strip()
     n = args.results if args.results is not None else cfg["search"]["results"]
