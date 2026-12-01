@@ -55,6 +55,7 @@ NOISE_BLOCK = re.compile(rf"<({NOISE_TAGS})\b[^>]*>.*?</\1>", re.S)
 WRAPPER_TAG = re.compile(r"</?(image|pasted_content)\b[^>]*>")
 PASTED = re.compile(r"\[Pasted text #(\d+)[^\]]*\]")
 CWD_TAG = re.compile(r"<cwd>([^<]+)</cwd>")
+INTERRUPTED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 PI_SKILL = re.compile(r'\A<skill name="[^"]*" location="[^"]*">\n.*?\n</skill>', re.S)
 WORD = re.compile(r"\w+(?:[.\-]\w+)*")
 
@@ -362,8 +363,11 @@ def parse_claude(raw, meta, msgs):
     if rec.get("isSidechain") and not meta["parent"]:
         return
     role = "subagent" if meta["parent"] else kind
-    text = block_text((rec.get("message") or {}).get("content"))
-    add_msg(meta, msgs, rec.get("timestamp"), role, clean(text), rec.get("cwd"))
+    text = clean(block_text((rec.get("message") or {}).get("content")))
+    # Claude Code's own line for an Esc press, stored as a user message
+    if INTERRUPTED.fullmatch(text):
+        return
+    add_msg(meta, msgs, rec.get("timestamp"), role, text, rec.get("cwd"))
 
 
 def parse_queued(rec, meta, msgs):
