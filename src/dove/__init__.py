@@ -1570,7 +1570,7 @@ def cells(c):
 
 def fit(text, width):
     """Cut text to a number of terminal columns: wide characters such as CJK take two."""
-    text = printable(" ".join(text.split()))
+    text = printable(text)
     if sum(cells(c) for c in text) <= width:
         return text
     out, used = [], 0
@@ -1624,7 +1624,8 @@ def choose(results, cur):
                 + mark(r),
                 width - 2,
             )
-            title, excerpt = fit(r["title"], width - 5), fit(hit["excerpt"], width - 5)
+            title = fit(" ".join(r["title"].split()), width - 5)
+            excerpt = fit(" ".join(hit["excerpt"].split()), width - 5)
             if i == cur:
                 rows += [f"\033[1;36m› {head}\033[0m", f"     \033[1m{title}\033[0m"]
             else:
