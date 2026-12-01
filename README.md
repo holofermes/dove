@@ -1,8 +1,10 @@
-# dove
+# <img src="docs/dove-mark.svg" alt="dove" width="240">
 
 *dove* is Italian for "where". Where was that chat?
 
 dove finds a past Claude Code or Codex chat from a loose description, whatever folder it was started in, and prints the command to resume it.
+
+![dove finds the chat from a loose description and prints the command to resume it](docs/dove.gif)
 
 ```
 dove that bug where the login page looped forever
