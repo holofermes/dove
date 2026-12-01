@@ -93,7 +93,8 @@ or subagent) and excerpt.
 
 --show --json prints {chat, messages, subagents}. chat has the fields of a result
 except rank, hits and continued_in, plus subagent_of for a subagent. messages are
-{index, time, role, text}; subagents are {chat, title, message_count}."""
+{index, time, role, text}; subagents are {chat, title, message_count}, and with words
+a subagent that has them also lists its messages."""
 
 
 def version():
@@ -1736,37 +1737,7 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
     if len(ids) > 1:
         die(f"{prefix} matches several chats: {', '.join(ids)}")
     sid = ids[0]
-    rows = db.execute(
-        """SELECT meta.seq, meta.ts, meta.role, msgs.text FROM meta
-        JOIN msgs ON msgs.rowid = meta.id WHERE meta.session = ? ORDER BY meta.seq""",
-        (sid,),
-    ).fetchall()
-    if terms:
-        found = {
-            seq
-            for (seq,) in db.execute(
-                """SELECT meta.seq FROM msgs JOIN meta ON meta.id = msgs.rowid
-                WHERE msgs MATCH ? AND meta.session = ?""",
-                (" OR ".join(terms), sid),
-            )
-        }
-        if not found:
-            die(f"nothing found in {sid}")
-        near = {seq + d for seq in found for d in range(-context, context + 1)}
-        rows = [r for r in rows if r[0] in near]
-    elif at is not None:
-        if not any(r[0] == at for r in rows):
-            die(f"{sid} has messages 0 to {rows[-1][0]}" if rows else f"{sid} has no messages")
-        rows = [r for r in rows if at - context <= r[0] <= at + context]
-    msgs = [{"index": seq, "time": ts, "role": role, "text": text} for seq, ts, role, text in rows]
-    info = session_info(db, sid)
-    parent = main_chat(db, sid)
-    later = Lineage(db).later(parent)
-    info["resume_session"], info["deleted"] = target(db, parent, later, scope)
-    info["resume"] = resume_cmd(info)
-    del info["resume_session"]
-    if parent != sid:
-        info["subagent_of"] = parent
+    msgs = chat_messages(db, sid)
     subagents = [
         {"chat": s, "title": t or "", "message_count": n}
         for s, t, n in db.execute(
@@ -1775,6 +1746,36 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
             (sid,),
         )
     ]
+    if terms:
+        # the words are looked for in the chat's subagents too
+        found = {}
+        for chat, seq in db.execute(
+            """SELECT meta.session, meta.seq FROM msgs JOIN meta ON meta.id = msgs.rowid
+            WHERE msgs MATCH ?1 AND meta.session IN
+                (SELECT id FROM sessions WHERE id = ?2 OR (parent = ?2 AND headless = 0))""",
+            (" OR ".join(terms), sid),
+        ):
+            found.setdefault(chat, set()).add(seq)
+        if not found:
+            die(f"nothing found in {sid}")
+        msgs = around(msgs, found.get(sid, ()), context)
+        for s in subagents:
+            if s["chat"] in found:
+                s["messages"] = around(chat_messages(db, s["chat"]), found[s["chat"]], context)
+    elif at is not None:
+        if not any(m["index"] == at for m in msgs):
+            die(
+                f"{sid} has messages 0 to {msgs[-1]['index']}" if msgs else f"{sid} has no messages"
+            )
+        msgs = around(msgs, {at}, context)
+    info = session_info(db, sid)
+    parent = main_chat(db, sid)
+    later = Lineage(db).later(parent)
+    info["resume_session"], info["deleted"] = target(db, parent, later, scope)
+    info["resume"] = resume_cmd(info)
+    del info["resume_session"]
+    if parent != sid:
+        info["subagent_of"] = parent
     if as_json:
         out = {"chat": info, "messages": msgs, "subagents": subagents}
         json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
@@ -1789,14 +1790,40 @@ def show_chat(db, prefix, at, context, as_json, terms, scope):
         lines.append(f"a subagent of {parent}")
     for s in subagents:
         lines.append(f"subagent {s['chat']}  {s['message_count']} messages  {s['title']}")
-    prev = None
+    lines += message_lines(msgs)
+    for s in subagents:
+        if "messages" in s:
+            lines.append(f"\nin subagent {s['chat']}  {s['title']}".rstrip())
+            lines += message_lines(s["messages"])
+    for line in lines:
+        print(printable(line))
+
+
+def chat_messages(db, sid):
+    return [
+        {"index": seq, "time": ts, "role": role, "text": text}
+        for seq, ts, role, text in db.execute(
+            """SELECT meta.seq, meta.ts, meta.role, msgs.text FROM meta
+            JOIN msgs ON msgs.rowid = meta.id WHERE meta.session = ? ORDER BY meta.seq""",
+            (sid,),
+        )
+    ]
+
+
+def around(msgs, found, context):
+    """The messages found and the ones within context of each."""
+    near = {seq + d for seq in found for d in range(-context, context + 1)}
+    return [m for m in msgs if m["index"] in near]
+
+
+def message_lines(msgs):
+    lines, prev = [], None
     for m in msgs:
         if prev is not None and m["index"] != prev + 1:
             lines.append("\n...")
         lines += [f"\n[{m['index']}] {local_time(m['time'])} {m['role']}", m["text"]]
         prev = m["index"]
-    for line in lines:
-        print(printable(line))
+    return lines
 
 
 # ---- main ----
@@ -1849,7 +1876,8 @@ def main():
     ap.add_argument(
         "--show",
         metavar="CHAT",
-        help="print a chat (id or prefix); with words, only the messages that have them",
+        help="print a chat (id or prefix); with words, only the messages that have them, "
+        "its subagents' too",
     )
     ap.add_argument("--at", type=int, metavar="N", help="with --show, center on message N")
     ap.add_argument(
