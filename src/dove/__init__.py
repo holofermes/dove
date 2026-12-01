@@ -1822,8 +1822,13 @@ def main():
         "With no words, list the chats worked in last.",
         epilog=JSON_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
-    ap.add_argument("query", nargs="*", help="what you remember, any words")
+    ap.add_argument(
+        "query",
+        nargs="*",
+        help="what you remember, any words; put -- before words that start with a dash",
+    )
     ap.add_argument("-n", "--results", type=int, help="number of chats to return")
     ap.add_argument(
         "-k",
@@ -1860,7 +1865,12 @@ def main():
     )
     ap.add_argument("--config", type=Path, help=f"default {CONFIG_PATH}")
     ap.add_argument("--version", action="version", version=f"dove {version()}")
-    args = ap.parse_args()
+    args, unknown = ap.parse_known_args()
+    if unknown:
+        ap.error(
+            f"unrecognized arguments: {' '.join(unknown)}; "
+            "put -- before search words that start with a dash"
+        )
     # bytes that aren't UTF-8 in the arguments can't go to sqlite as they are
     for key, value in vars(args).items():
         if isinstance(value, str):
