@@ -21,3 +21,4 @@ per_chat = 3     # max messages from one chat
 # [sources]
 # claude = "~/.claude/projects"
 # codex = ["~/.codex/sessions", "~/.codex/archived_sessions"]
+# pi = "~/.pi/agent/sessions"

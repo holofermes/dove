@@ -1,7 +1,7 @@
 {
   "name": "dove",
   "version": "0.1.0",
-  "description": "Find a past Claude Code or Codex chat from a vague description, whatever folder it was started in",
+  "description": "Find a past Claude Code, Codex or pi chat from a vague description, whatever folder it was started in",
   "author": {
     "name": "holofermes",
     "url": "https://github.com/holofermes"
@@ -14,12 +14,13 @@
     "search",
     "sessions",
     "resume",
-    "codex"
+    "codex",
+    "pi"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "dove",
-    "shortDescription": "Find a past Claude Code or Codex chat and resume it.",
+    "shortDescription": "Find a past Claude Code, Codex or pi chat and resume it.",
     "developerName": "holofermes",
     "category": "Productivity",
     "defaultPrompt": [

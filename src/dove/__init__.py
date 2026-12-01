@@ -1,4 +1,4 @@
-"""dove: find a past Claude Code or Codex chat from a vague description."""
+"""dove: find a past Claude Code, Codex or pi chat from a vague description."""
 
 import argparse
 import contextlib
@@ -28,6 +28,7 @@ HOME = Path.home()
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "dove" / "config.toml"
 INDEX_PATH = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "dove" / "index.sqlite"
 SCHEMA_VERSION = 6
+SOURCES = ("claude", "codex", "pi")
 UUID_LEN = 36
 HISTORY = "history.jsonl"
 SLASH_COMMAND = re.compile(r"/[\w:-]+(\s|$)")
@@ -54,6 +55,7 @@ NOISE_BLOCK = re.compile(rf"<({NOISE_TAGS})\b[^>]*>.*?</\1>", re.S)
 WRAPPER_TAG = re.compile(r"</?(image|pasted_content)\b[^>]*>")
 PASTED = re.compile(r"\[Pasted text #(\d+)[^\]]*\]")
 CWD_TAG = re.compile(r"<cwd>([^<]+)</cwd>")
+PI_SKILL = re.compile(r'\A<skill name="[^"]*" location="[^"]*">\n.*?\n</skill>', re.S)
 WORD = re.compile(r"\w+(?:[.\-]\w+)*")
 
 STOPWORDS = set(
@@ -180,9 +182,12 @@ status = Status(False)
 def default_sources():
     claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     codex = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+    pi = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi" / "agent").expanduser()
+    pi_sessions = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
     return {
         "claude": [real(claude / "projects")],
         "codex": [real(codex / "sessions"), real(codex / "archived_sessions")],
+        "pi": [real(Path(pi_sessions).expanduser() if pi_sessions else pi / "sessions")],
     }
 
 
@@ -214,6 +219,9 @@ def history_files(cfg):
     kept after the chat's transcript is gone."""
     found = {}
     for source, roots in cfg["sources"].items():
+        # pi keeps no prompt history
+        if source == "pi":
+            continue
         for root in roots:
             path = root.parent / HISTORY
             if is_file(path):
@@ -275,8 +283,8 @@ def load_config(path, explicit):
             die(f"{path}: sources must be a [sources] section")
         cfg["sources"] = {}
         for name, value in user["sources"].items():
-            if name not in ("claude", "codex"):
-                die(f"{path}: unknown source {name}, use claude or codex")
+            if name not in SOURCES:
+                die(f"{path}: unknown source {name}, use claude, codex or pi")
             paths = [value] if isinstance(value, str) else value
             if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
                 die(f"{path}: [sources] {name} must be a folder or a list of folders")
@@ -416,6 +424,34 @@ def codex_message(item, ts, meta, msgs):
     add_msg(meta, msgs, ts, role, clean(text), None)
 
 
+def parse_pi(raw, meta, msgs):
+    if b'"role":"assistant"' in raw and b'"type":"text"' not in raw:
+        return
+    wanted = (b'"type":"session', b'"role":"user"', b'"role":"assistant"')
+    if not any(w in raw for w in wanted):
+        return
+    rec = json.loads(raw)
+    kind = rec.get("type")
+    if kind == "session":
+        meta["cwd"] = meta["cwd"] or string(rec.get("cwd"))
+        return
+    # the name given with /name or --name
+    if kind == "session_info" and rec.get("name"):
+        meta["title"], meta["custom_title"] = string(rec["name"]), True
+        return
+    if kind != "message":
+        return
+    msg = rec.get("message") or {}
+    role = msg.get("role")
+    if role not in ("user", "assistant"):
+        return
+    text = block_text(msg.get("content"))
+    if role == "user":
+        # /skill:name puts the skill's file before what was typed
+        text = PI_SKILL.sub("", text)
+    add_msg(meta, msgs, rec.get("timestamp"), role, clean(text), None)
+
+
 def string(value):
     """A field as text: anything but a string counts as missing, and lone surrogates, which
     some transcripts carry, become ? since sqlite can't store them."""
@@ -521,6 +557,8 @@ def scan(job):
                     parse_history(source, path, raw, msgs)
                 elif source == "claude":
                     parse_claude(raw, meta, msgs)
+                elif source == "pi":
+                    parse_pi(raw, meta, msgs)
                 else:
                     parse_codex(raw, meta, msgs)
             except (ValueError, AttributeError, TypeError, OverflowError, OSError):
@@ -528,9 +566,13 @@ def scan(job):
     return source, path, offset, offset + end, meta, msgs
 
 
-def session_id(path):
-    # both tools end the transcript file name with the session UUID; a subagent's is agent-<id>
-    return Path(path).stem[-UUID_LEN:]
+def session_id(source, path):
+    stem = Path(path).stem
+    # pi names the file <time>_<id>, and --session-id lets the user pick the id
+    if source == "pi":
+        return stem.partition("_")[2] or stem
+    # Claude Code and Codex end the file name with the session UUID; a subagent's is agent-<id>
+    return stem[-UUID_LEN:]
 
 
 def list_files(cfg):
@@ -542,6 +584,10 @@ def list_files(cfg):
             if source == "claude":
                 files += [(source, p) for p in root.glob("*/*.jsonl")]
                 files += [(source, p) for p in root.glob("*/*/subagents/**/agent-*.jsonl")]
+            elif source == "pi":
+                # a folder per project, except in a session folder given to pi
+                files += [(source, p) for p in root.glob("*.jsonl")]
+                files += [(source, p) for p in root.glob("*/*.jsonl")]
             else:
                 files += [(source, p) for p in root.rglob("rollout-*.jsonl")]
     files += [(source, p) for p, source in history_files(cfg).items()]
@@ -876,7 +922,7 @@ def refresh(db, cfg, rebuild):
 
 
 def store_transcript(db, source, key, start, size, meta, msgs, ids):
-    sid = session_id(key)
+    sid = session_id(source, key)
     db.execute("INSERT OR IGNORE INTO copies VALUES (?, ?)", (sid, key))
     row = db.execute(
         "SELECT messages, headless, path FROM sessions WHERE id = ?", (sid,)
@@ -1506,14 +1552,15 @@ def pick(cfg, query, chats, n, budget):
 
 # ---- output ----
 
+RESUME = {"claude": ["claude", "-r"], "codex": ["codex", "resume"], "pi": ["pi", "--session"]}
+
 
 def resume_cmd(c):
     sid = c["resume_session"]
     if c["deleted"]:
         # its tool can't reopen it, but dove kept its messages
         return f"dove --show {c['session']}"
-    source = c["source"]
-    tool = "claude -r" if source == "claude" else "codex resume"
+    tool = " ".join(RESUME[c["source"]])
     cwd = c["cwd"]
     cd = f"cd {shell_path(cwd)} && " if cwd and is_dir(Path(cwd)) else ""
     return f"{cd}{tool} {sid}"
@@ -1666,7 +1713,7 @@ def choose(results, cur):
 
 def resume(r):
     sid = r["continued_in"] or r["session"]
-    argv = ["claude", "-r", sid] if r["source"] == "claude" else ["codex", "resume", sid]
+    argv = [*RESUME[r["source"]], sid]
     print(r["resume"], flush=True)
     if r["cwd"] and is_dir(Path(r["cwd"])):
         os.chdir(r["cwd"])
@@ -1771,7 +1818,7 @@ def main():
     utf8_pipes()
     ap = argparse.ArgumentParser(
         prog="dove",
-        description="Find a past Claude Code or Codex chat from a vague description. "
+        description="Find a past Claude Code, Codex or pi chat from a vague description. "
         "With no words, list the chats worked in last.",
         epilog=JSON_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1790,7 +1837,7 @@ def main():
     )
     ap.add_argument("--here", action="store_true", help="only chats in this folder or below")
     ap.add_argument("--since", metavar="DATE", help="only messages from DATE on, as YYYY-MM-DD")
-    ap.add_argument("--source", choices=("claude", "codex"), help="only chats of one tool")
+    ap.add_argument("--source", choices=SOURCES, help="only chats of one tool")
     ap.add_argument(
         "--role", choices=("user", "assistant", "subagent"), help="only messages from one role"
     )
@@ -1849,7 +1896,7 @@ def main():
         since = when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
     if not any(is_dir(root) for roots in cfg["sources"].values() for root in roots):
         paths = ", ".join(str(r) for roots in cfg["sources"].values() for r in roots)
-        die(f"no Claude Code or Codex chats found in {paths}")
+        die(f"no Claude Code, Codex or pi chats found in {paths}")
 
     def log(msg):
         if args.verbose:
@@ -1875,8 +1922,9 @@ def main():
     if args.rebuild and not query:
         return
 
-    # Claude Code and Codex set these in their shells, so a chat never finds itself
-    exclude = {os.environ.get(v) for v in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")} - {None}
+    # Claude Code, Codex and pi set these in their shells, so a chat never finds itself
+    ids = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID")
+    exclude = {os.environ.get(v) for v in ids} - {None}
     flt = {
         "scope": scope(cfg),
         "source": args.source,
