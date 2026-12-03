@@ -1,12 +1,12 @@
 {
   "name": "dove",
-  "description": "dove, a finder for past Claude Code, Codex and pi chats",
+  "description": "dove, a finder for past Claude Code, Codex, pi and Antigravity CLI chats",
   "owner": { "name": "holofermes", "url": "https://github.com/holofermes" },
   "plugins": [
     {
       "name": "dove",
       "source": "./",
-      "description": "Find a past Claude Code, Codex or pi chat from a vague description, whatever folder it was started in"
+      "description": "Find a past Claude Code, Codex, pi or Antigravity CLI chat from a vague description, whatever folder it was started in"
     }
   ]
 }

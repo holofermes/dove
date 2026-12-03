@@ -1,4 +1,4 @@
-"""dove: find a past Claude Code, Codex or pi chat from a vague description."""
+"""dove: find a past Claude Code, Codex, pi or Antigravity CLI chat from a vague description."""
 
 import argparse
 import contextlib
@@ -22,13 +22,13 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 HOME = Path.home()
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "dove" / "config.toml"
 INDEX_PATH = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "dove" / "index.sqlite"
 SCHEMA_VERSION = 6
-SOURCES = ("claude", "codex", "pi")
+SOURCES = ("claude", "codex", "pi", "agy")
 UUID_LEN = 36
 HISTORY = "history.jsonl"
 SLASH_COMMAND = re.compile(r"/[\w:-]+(\s|$)")
@@ -57,6 +57,11 @@ PASTED = re.compile(r"\[Pasted text #(\d+)[^\]]*\]")
 CWD_TAG = re.compile(r"<cwd>([^<]+)</cwd>")
 INTERRUPTED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 PI_SKILL = re.compile(r'\A<skill name="[^"]*" location="[^"]*">\n.*?\n</skill>', re.S)
+PBTXT_STRING = re.compile(rb'(\w+):\s*"((?:[^"\\]|\\.)*)"', re.S)
+PBTXT_ESCAPE = re.compile(
+    rb"\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U(000[0-9a-fA-F]{5}|0010[0-9a-fA-F]{4})|(.))",
+    re.S,
+)
 WORD = re.compile(r"\w+(?:[.\-]\w+)*")
 
 STOPWORDS = set(
@@ -188,10 +193,12 @@ def default_sources():
     codex = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
     pi = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi" / "agent").expanduser()
     pi_sessions = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+    agy = HOME / ".gemini" / "antigravity-cli"
     return {
         "claude": [real(claude / "projects")],
         "codex": [real(codex / "sessions"), real(codex / "archived_sessions")],
         "pi": [real(Path(pi_sessions).expanduser() if pi_sessions else pi / "sessions")],
+        "agy": [real(agy / "conversations")],
     }
 
 
@@ -288,7 +295,7 @@ def load_config(path, explicit):
         cfg["sources"] = {}
         for name, value in user["sources"].items():
             if name not in SOURCES:
-                die(f"{path}: unknown source {name}, use claude, codex or pi")
+                die(f"{path}: unknown source {name}, use claude, codex, pi or agy")
             paths = [value] if isinstance(value, str) else value
             if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
                 die(f"{path}: [sources] {name} must be a folder or a list of folders")
@@ -459,6 +466,181 @@ def parse_pi(raw, meta, msgs):
     add_msg(meta, msgs, rec.get("timestamp"), role, clean(text), None)
 
 
+# agy keeps a chat in a sqlite file, with one protobuf message for the chat and one for each
+# step of it. The numbers are from the message definitions inside the agy binary, 1.5.22
+AGY_USER, AGY_ASSISTANT = 14, 15  # the step_type of a typed message and of a model turn
+AGY_FORMAT = 0  # the step_format these numbers hold for
+AGY_HEADLESS = 2  # the interaction mode of agy -p
+AGY_CHAT = {"created": (2,), "parent": (5,), "folder": (7,), "mode": (25,)}
+AGY_SUBAGENT = {"title": (8, 2), "prompt": (8, 3)}
+AGY_STEP = {"time": (5, 1), AGY_USER: (19, 2), AGY_ASSISTANT: (20, 1)}
+
+
+def pb_varint(buf, pos):
+    value = shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+
+
+def pb_fields(buf):
+    """The fields of a protobuf message as (number, value): a whole number as it is, text
+    or a message as bytes, a fixed-width number as None."""
+    pos = 0
+    while pos < len(buf):
+        key, pos = pb_varint(buf, pos)
+        kind = key & 7
+        if kind == 0:
+            value, pos = pb_varint(buf, pos)
+        elif kind == 2:
+            size, pos = pb_varint(buf, pos)
+            value, pos = buf[pos : pos + size], pos + size
+        elif kind in (1, 5):
+            value, pos = None, pos + (8 if kind == 1 else 4)
+        else:
+            raise ValueError("not a protobuf message")
+        if pos > len(buf):
+            raise ValueError("protobuf message cut short")
+        yield key >> 3, value
+
+
+def pb_get(buf, path):
+    """The first value at a path of field numbers, or None."""
+    for number in path:
+        if not isinstance(buf, bytes):
+            return None
+        buf = next((value for n, value in pb_fields(buf) if n == number), None)
+    return buf
+
+
+def pb_text(buf, path):
+    value = pb_get(buf, path)
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else None
+
+
+def pb_time(buf, path):
+    """A protobuf Timestamp, seconds and nanoseconds, as the UTC text the index keeps."""
+    seconds, nanos = pb_get(buf, (*path, 1)), pb_get(buf, (*path, 2))
+    if not isinstance(seconds, int):
+        return None
+    return utc_text(seconds + (nanos if isinstance(nanos, int) else 0) / 1e9)
+
+
+def uri_folder(uri):
+    """The folder a file:// URI names; None for any other kind."""
+    parts = urlsplit(uri or "")
+    path = unquote(parts.path)
+    if parts.scheme != "file" or not path:
+        return None
+    # file:///C:/Users/me on Windows
+    if re.match(r"/[A-Za-z]:", path):
+        path = path[1:]
+    return str(Path(path))
+
+
+def agy_title_file(path):
+    """agy keeps a chat's title apart from the chat, in annotations/<id>.pbtxt"""
+    path = Path(path)
+    return path.parent.parent / "annotations" / f"{path.stem}.pbtxt"
+
+
+def agy_title(path):
+    try:
+        raw = agy_title_file(path).read_bytes()
+    except OSError:
+        return None
+
+    def plain(m):
+        octal, hexa, short, long, char = m.groups()
+        if octal or hexa:
+            return bytes([int(octal, 8) & 0xFF if octal else int(hexa, 16)])
+        if short or long:
+            return chr(int(short or long, 16)).encode("utf-8", "replace")
+        return {b"n": b"\n", b"r": b"\r", b"t": b"\t"}.get(char, char)
+
+    for key, value in PBTXT_STRING.findall(raw):
+        if key == b"title":
+            return PBTXT_ESCAPE.sub(plain, value).decode("utf-8", "replace") or None
+    return None
+
+
+def open_agy(path):
+    """The chat's sqlite file, opened without writing next to it. With steps waiting in its
+    -wal file agy is at work and has the files a reader needs. With none the main file
+    holds it all and is read as it is: a plain read-only open would leave a -shm file."""
+    uri = Path(path).resolve().as_uri()
+    modes = ("mode=ro", "immutable=1") if file_size(f"{path}-wal") else ("immutable=1",)
+    for mode in modes:
+        try:
+            db = sqlite3.connect(f"{uri}?{mode}", uri=True, timeout=1)
+            db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            return db
+        except sqlite3.Error as e:
+            error = e
+    raise error
+
+
+def scan_agy(path):
+    """Read an agy chat whole. Its steps can change after they are written, so the next
+    read starts over instead of going on from where this one stopped."""
+    meta, msgs = new_meta(), []
+    unread = "agy", path, 0, 0, None, None
+    try:
+        db = open_agy(path)
+    except (sqlite3.Error, OSError):
+        # unreadable now; with no record of it, the next run tries again
+        return unread
+    try:
+        chat = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
+        steps = db.execute(
+            "SELECT step_type, step_format, step_payload FROM steps "
+            "WHERE step_type IN (?, ?) ORDER BY idx",
+            (AGY_USER, AGY_ASSISTANT),
+        ).fetchall()
+    except sqlite3.Error as e:
+        if "no such" not in str(e):
+            return unread
+        # a table or column is gone: a layout dove doesn't know
+        meta["unreadable"] = True
+        return "agy", path, 0, 0, meta, msgs
+    finally:
+        db.close()
+    chat = chat[0] if chat and isinstance(chat[0], bytes) else b""
+    try:
+        meta["parent"] = pb_text(chat, AGY_CHAT["parent"]) or None
+        meta["cwd"] = uri_folder(pb_text(chat, AGY_CHAT["folder"]))
+        meta["headless"] = pb_get(chat, AGY_CHAT["mode"]) == AGY_HEADLESS
+        if meta["parent"]:
+            # a subagent's task is in its chat record, not in a step
+            meta["title"] = pb_text(chat, AGY_SUBAGENT["title"]) or None
+            prompt = pb_text(chat, AGY_SUBAGENT["prompt"]) or ""
+            add_msg(meta, msgs, pb_time(chat, AGY_CHAT["created"]), "subagent", clean(prompt), None)
+        else:
+            meta["title"] = agy_title(path)
+    except (ValueError, IndexError, OverflowError, OSError):
+        meta["unreadable"] = True
+        return "agy", path, 0, 0, meta, []
+    typed = 0
+    for kind, fmt, payload in steps:
+        typed += kind == AGY_USER
+        if fmt != AGY_FORMAT or not isinstance(payload, bytes):
+            continue
+        try:
+            ts = pb_time(payload, AGY_STEP["time"])
+            text = pb_text(payload, AGY_STEP[kind]) or ""
+        except (ValueError, IndexError, OverflowError, OSError):
+            continue
+        role = "user" if kind == AGY_USER else "assistant"
+        add_msg(meta, msgs, ts, "subagent" if meta["parent"] else role, clean(text), None)
+    # typed messages that all came out empty: the layout changed
+    meta["unreadable"] = bool(typed) and not msgs
+    return "agy", path, 0, 0, meta, msgs
+
+
 def string(value):
     """A field as text: anything but a string counts as missing, and lone surrogates, which
     some transcripts carry, become ? since sqlite can't store them."""
@@ -482,21 +664,32 @@ def add_msg(meta, msgs, ts, role, text, cwd):
 
 
 def parse_history(source, path, raw, prompts):
-    """One line of a prompt history: Claude Code's has the folder, Codex's only the chat."""
+    """One line of a prompt history: Claude Code's and agy's have the folder, Codex's only
+    the chat."""
     rec = json.loads(raw)
     if source == "claude":
         sid, text, cwd = rec.get("sessionId"), rec.get("display"), rec.get("project")
         ts = rec.get("timestamp", 0) / 1000
         if isinstance(text, str):
             text = unpaste(path, text, rec.get("pastedContents") or {})
+    elif source == "agy":
+        if rec.get("type") == "slash_command":
+            return
+        sid, text, cwd = rec.get("conversationId"), rec.get("display"), rec.get("workspace")
+        ts = rec.get("timestamp", 0) / 1000
     else:
         sid, text, cwd, ts = rec.get("session_id"), rec.get("text"), None, rec.get("ts", 0)
     if not isinstance(sid, str) or not isinstance(text, str) or SLASH_COMMAND.match(text):
         return
     text = clean(text)
     if text and ts:
-        iso = datetime.fromtimestamp(ts, UTC).isoformat(timespec="milliseconds")
-        prompts.append((sid, text, iso.replace("+00:00", "Z"), cwd))
+        prompts.append((sid, text, utc_text(ts), cwd))
+
+
+def utc_text(seconds):
+    """Seconds since 1970 as the UTC text the index keeps."""
+    iso = datetime.fromtimestamp(seconds, UTC).isoformat(timespec="milliseconds")
+    return iso.replace("+00:00", "Z")
 
 
 def unpaste(path, text, pasted):
@@ -530,9 +723,24 @@ def is_history(path):
     return Path(path).name == HISTORY
 
 
+def new_meta():
+    return {
+        "cwd": None,
+        "title": None,
+        "custom_title": False,
+        "first_user": None,
+        "headless": False,
+        "start": None,
+        "parent": None,
+        "unreadable": False,
+    }
+
+
 def scan(job):
     """Parse a session file from a byte offset up to its last complete line."""
     source, path, offset = job
+    if source == "agy" and not is_history(path):
+        return scan_agy(path)
     try:
         with open(path, "rb") as f:
             f.seek(offset)
@@ -541,15 +749,8 @@ def scan(job):
         # unreadable now; with no record of it, the next run tries again
         return source, path, offset, offset, None, None
     end = data.rfind(b"\n") + 1
-    meta = {
-        "cwd": None,
-        "title": None,
-        "custom_title": False,
-        "first_user": None,
-        "headless": False,
-        "start": None,
-        "parent": subagent_parent(path) if source == "claude" else None,
-    }
+    meta = new_meta()
+    meta["parent"] = subagent_parent(path) if source == "claude" else None
     if meta["parent"]:
         try:
             info = json.loads(Path(path).with_suffix(".meta.json").read_text())
@@ -595,6 +796,8 @@ def list_files(cfg):
                 # a folder per project, except in a session folder given to pi
                 files += [(source, p) for p in root.glob("*.jsonl")]
                 files += [(source, p) for p in root.glob("*/*.jsonl")]
+            elif source == "agy":
+                files += [(source, p) for p in root.glob("*.db")]
             else:
                 files += [(source, p) for p in root.rglob("rollout-*.jsonl")]
     files += [(source, p) for p, source in history_files(cfg).items()]
@@ -812,17 +1015,18 @@ def refresh(db, cfg, rebuild):
         key = str(path)
         listed[key] = source
         try:
-            st = path.stat()
+            size, mtime = file_state(source, key)
         except OSError:
             continue
         old = known.get(key)
-        if old and old[0] == st.st_size and old[1] == st.st_mtime_ns:
+        if old and old[0] == size and old[1] == mtime:
             continue
-        offset = old[2] if old and st.st_size >= old[0] else 0
-        # a history cut down keeps its chats; store_history skips what it already has
-        if offset == 0 and old and not is_history(key):
+        offset = old[2] if old and size >= old[0] else 0
+        # a history cut down keeps its chats; store_history skips what it already has. An agy
+        # chat is read whole and takes the place of what is stored once it has been read
+        if offset == 0 and old and not is_history(key) and source != "agy":
             forget_path(db, key)
-        jobs.append((source, key, offset, st.st_size, st.st_mtime_ns))
+        jobs.append((source, key, offset, size, mtime))
     # the chats of files gone from disk or left out of this config stay, as a deleted chat
     # lives only here. A chat stored from a copy that is now gone is read again from another
     queued = {job[1] for job in jobs}
@@ -834,10 +1038,10 @@ def refresh(db, cfg, rebuild):
         if key not in listed or key in queued or is_history(key) or file_size(holder) is not None:
             continue
         try:
-            st = Path(key).stat()
+            size, mtime = file_state(listed[key], key)
         except OSError:
             continue
-        jobs.append((listed[key], key, 0, st.st_size, st.st_mtime_ns))
+        jobs.append((listed[key], key, 0, size, mtime))
         queued.add(key)
     if not jobs:
         return 0
@@ -891,12 +1095,16 @@ def refresh(db, cfg, rebuild):
             )
             if is_history(key):
                 store_history(db, source, key, msgs, ids)
+            elif meta["unreadable"]:
+                # what is stored of the chat stays
+                unreadable.append(key)
             else:
                 store_transcript(db, source, key, start, size, meta, msgs, ids)
             if (
                 not msgs
                 and start == 0
                 and size > 50_000
+                and source != "agy"
                 and not (meta["parent"] or meta["headless"])
             ):
                 unreadable.append(key)
@@ -958,6 +1166,10 @@ def store_transcript(db, source, key, start, size, meta, msgs, ids):
             db.execute("UPDATE files SET offset = 0 WHERE path = ?", (row[2],))
         forget(db, sid)
         row = None
+    elif row and source == "agy":
+        # read whole, it takes the place of what is stored
+        forget(db, sid)
+        row = None
     if meta["headless"] or (row and row[1]):
         forget(db, sid)
         db.execute(
@@ -973,6 +1185,22 @@ def file_size(path):
         return Path(path).stat().st_size
     except OSError:
         return None
+
+
+def file_state(source, path):
+    """Size and change time of a chat's file, to tell when to read it again. An agy chat
+    has its newest steps in a -wal file until agy folds them in, and its title in a file of
+    its own, so those count too."""
+    st = Path(path).stat()
+    size, mtime = st.st_size, st.st_mtime_ns
+    if source == "agy" and not is_history(path):
+        for extra in (Path(f"{path}-wal"), agy_title_file(path)):
+            try:
+                st = extra.stat()
+            except OSError:
+                continue
+            size, mtime = size + st.st_size, max(mtime, st.st_mtime_ns)
+    return size, mtime
 
 
 def same_file(a, b):
@@ -1559,7 +1787,12 @@ def pick(cfg, query, chats, n, budget):
 
 # ---- output ----
 
-RESUME = {"claude": ["claude", "-r"], "codex": ["codex", "resume"], "pi": ["pi", "--session"]}
+RESUME = {
+    "claude": ["claude", "-r"],
+    "codex": ["codex", "resume"],
+    "pi": ["pi", "--session"],
+    "agy": ["agy", "--conversation"],
+}
 
 
 def resume_cmd(c):
@@ -1851,7 +2084,8 @@ def main():
     utf8_pipes()
     ap = argparse.ArgumentParser(
         prog="dove",
-        description="Find a past Claude Code, Codex or pi chat from a vague description. "
+        description="Find a past Claude Code, Codex, pi or Antigravity CLI chat from a vague "
+        "description. "
         "With no words, list the chats worked in last.",
         epilog=JSON_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1943,7 +2177,7 @@ def main():
         since = when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
     if not any(is_dir(root) for roots in cfg["sources"].values() for root in roots):
         paths = ", ".join(str(r) for roots in cfg["sources"].values() for r in roots)
-        die(f"no Claude Code, Codex or pi chats found in {paths}")
+        die(f"no Claude Code, Codex, pi or Antigravity CLI chats found in {paths}")
 
     def log(msg):
         if args.verbose:
@@ -1969,8 +2203,13 @@ def main():
     if args.rebuild and not query:
         return
 
-    # Claude Code, Codex and pi set these in their shells, so a chat never finds itself
-    ids = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID")
+    # Claude Code, Codex, pi and agy set these in their shells, so a chat never finds itself
+    ids = (
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "PI_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    )
     exclude = {os.environ.get(v) for v in ids} - {None}
     flt = {
         "scope": scope(cfg),

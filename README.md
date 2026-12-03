@@ -2,7 +2,7 @@
 
 *dove* is Italian for "where". Where was that chat?
 
-dove finds a past Claude Code, Codex or pi chat from a loose description, whatever folder it was started in, and prints the command to resume it.
+dove finds a past Claude Code, Codex, pi or Antigravity CLI chat from a loose description, whatever folder it was started in, and prints the command to resume it.
 
 ![dove finds the chat from a loose description and prints the command to resume it](docs/dove.gif)
 
@@ -41,6 +41,14 @@ pi install git:github.com/holofermes/dove
 
 Then say "dove it", as in Claude Code.
 
+## In Antigravity CLI
+
+```
+agy plugin install https://github.com/holofermes/dove
+```
+
+Then say "dove it", as in Claude Code.
+
 ## In a terminal
 
 With [uv](https://docs.astral.sh/uv/getting-started/installation/):
@@ -58,9 +66,9 @@ Each search sends the LLM your description, then about 30 short excerpts of matc
 
 ## How it works
 
-dove indexes the text of every message (no tool output, no images) from `~/.claude/projects`, subagents included, `~/.codex/sessions`, `~/.codex/archived_sessions` and `~/.pi/agent/sessions` into a sqlite full-text index in `~/.cache/dove` that only you can read. Each run reads only what was added since the last one. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` and the XDG folders are honored. Where `~/.cache/dove` can't be written, as in an agent's sandbox, dove searches the index as it was last updated.
+dove indexes the text of every message (no tool output, no images) from `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.pi/agent/sessions` and `~/.gemini/antigravity-cli/conversations`, Claude Code's and Antigravity CLI's subagents included, into a sqlite full-text index in `~/.cache/dove` that only you can read. Each run reads only what was added since the last one; an Antigravity CLI chat that changed is read whole. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` and the XDG folders are honored. Where `~/.cache/dove` can't be written, as in an agent's sandbox, dove searches the index as it was last updated.
 
-Claude Code deletes chats older than 30 days by default. dove keeps what it indexed of a deleted chat, and the prompts in Claude Code's and Codex's `history.jsonl` for chats it never saw, so it still finds them and prints a `dove --show` to read them; they can't be resumed. `--rebuild` keeps them; deleting `~/.cache/dove` drops them. To keep whole chats longer, raise [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) in `~/.claude/settings.json`.
+Claude Code deletes chats older than 30 days by default. dove keeps what it indexed of a deleted chat, and the prompts in Claude Code's, Codex's and Antigravity CLI's `history.jsonl` for chats it never saw, so it still finds them and prints a `dove --show` to read them; they can't be resumed. `--rebuild` keeps them; deleting `~/.cache/dove` drops them. To keep whole chats longer, raise [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays) in `~/.claude/settings.json`.
 
 ## License
 

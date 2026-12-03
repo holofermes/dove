@@ -1,7 +1,7 @@
 [project]
 name = "dove-cli"
 version = "0.1.0"
-description = "Find a past Claude Code, Codex or pi chat from a vague description"
+description = "Find a past Claude Code, Codex, pi or Antigravity CLI chat from a vague description"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
